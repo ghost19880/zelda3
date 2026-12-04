@@ -7,6 +7,7 @@
 #include "hud_it.h"
 #include "config.h"
 #include "hd_inv.h"
+#include "hd_rumble.h"
 
 // Inventario esteso a 6 colonne (opzione ExtendedInventory), altrimenti
 // quello originale a 5 colonne
@@ -437,8 +438,10 @@ void Hud_RefillLogic() {  // 8ddb92
     if (link_lowlife_countdown_timer_beep) {
       link_lowlife_countdown_timer_beep--;
     } else if (!sound_effect_1) {
-      if (!(enhanced_features0 & kFeatures0_DisableLowHealthBeep))
+      if (!(enhanced_features0 & kFeatures0_DisableLowHealthBeep)) {
         sound_effect_1 = 43;
+        HdRumble(kRumble_Heartbeat);
+      }
       link_lowlife_countdown_timer_beep = 32 - 1;
     }
   }

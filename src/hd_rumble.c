@@ -34,6 +34,16 @@ static const struct { float strength; int ms; } kRumble[kRumble_Count] = {
   [kRumble_DungeonBoom] = { MEDIUM(100), kFsaLevel1 },
   [kRumble_BirdFreed] = { MEDIUM(30), 250 },
   [kRumble_StatueShake] = { MEDIUM(15), 100 },  // renewed while they shake
+  // subtle feedback for the common moments: enemies, items and the mirror
+  [kRumble_EnemyHit] = { MEDIUM(15), 120 },
+  [kRumble_EnemyDefeat] = { MEDIUM(30), 250 },
+  [kRumble_Item] = { MEDIUM(25), 200 },
+  [kRumble_Teleport] = { MEDIUM(45), 400 },
+  [kRumble_Heartbeat] = { MEDIUM(12), 120 },
+  // the sword charge, its completion and the release of the spin attack
+  [kRumble_SwordCharge] = { MEDIUM(8), 100 },
+  [kRumble_SwordCharged] = { MEDIUM(25), 200 },
+  [kRumble_SpinAttack] = { MEDIUM(60), 350 },
 };
 #undef MEDIUM
 
@@ -52,9 +62,9 @@ static void Play(float strength, int ms) {
   if ((int32)(s_until - now) > 0 && strength < s_strength * 0.9f)
     return;
   s_until = now + ms, s_strength = strength;
-  // the GameCube pad has one motor: only the heavy (left) one, as Dolphin
-  // plays it on a modern pad (Motor L); the light one made it feel longer
-  Host_Rumble(strength, 0.0f, ms);
+  // the GameCube pad has one motor: it ignores the light (right) channel, so
+  // this stays the same there; pads with two motors get a softer, richer buzz
+  Host_Rumble(strength, strength * 0.35f, ms);
 }
 
 static bool CanRumble(int kind) {

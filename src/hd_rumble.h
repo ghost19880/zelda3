@@ -32,6 +32,14 @@ enum {
   kRumble_DungeonBoom,   // each boom of the Palace of Darkness and Ganon's Tower openings
   kRumble_BirdFreed,     // the weathervane breaks and the bird flies free
   kRumble_StatueShake,   // the Desert Palace statues shake before sliding away, renewed while they shake
+  kRumble_EnemyHit,      // Link hits an enemy and the blow really lands (short, light)
+  kRumble_EnemyDefeat,   // Link kills an enemy (normal sprite death, not a boss)
+  kRumble_Item,          // Link receives an item
+  kRumble_Teleport,      // the Magic Mirror teleports Link
+  kRumble_Heartbeat,     // low health: a faint pulse, once for each low-health beep
+  kRumble_SwordCharge,   // the sword charge: a soft pulse while it grows
+  kRumble_SwordCharged,  // the sword charge is full
+  kRumble_SpinAttack,    // the spin attack is released
   kRumble_Count,
 };
 

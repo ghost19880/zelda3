@@ -751,6 +751,7 @@ static const char *Tr(const char *it) {
     { "Musica MSU", "MSU music" },
     { "Attiva MSU", "Enable MSU" },
     { "Versione MSU", "MSU version" },
+    { "Volume MSU", "MSU volume" },
     { "Attiva audio", "Enable audio" },
     { "Frequenza", "Frequency" },
     { "Canali", "Channels" },
@@ -932,6 +933,7 @@ static const char *Tr(const char *it) {
     { "Musica MSU", "M\xc3\xbasica MSU" },
     { "Attiva MSU", "Activar MSU" },
     { "Versione MSU", "Versi\xc3\xb3n MSU" },
+    { "Volume MSU", "Volumen MSU" },
     { "Attiva audio", "Activar audio" },
     { "Frequenza", "Frecuencia" },
     { "Canali", "Canales" },
@@ -1031,6 +1033,7 @@ static void SaveSettings() {
     AddIni(v, &n, "[Sound]", "ResumeMSU", "%d", g_config.resume_msu);
     AddIni(v, &n, "[Sound]", "EnableAudio", "%d", g_config.enable_audio);
     AddIni(v, &n, "[Sound]", "Volume", "%d", g_config.volume);
+    AddIni(v, &n, "[Sound]", "MSUVolume", "%d", g_config.msuvolume);
     AddIni(v, &n, "[Sound]", "AudioFreq", "%d", g_config.audio_freq);
     AddIni(v, &n, "[Sound]", "AudioSamples", "%d", g_config.audio_samples);
     AddIni(v, &n, "[Sound]", "AudioChannels", "%d", g_config.audio_channels);
@@ -1432,6 +1435,8 @@ static void BuildItemsRaw(void) {
         if (kMsuVersions[i] == g_msu_version)
           ver = i;
       AddItem(4, "Versione MSU", kMsuVersionNames[ver])->disabled = !msu;
+      snprintf(buf, sizeof(buf), "%d%%", g_config.msuvolume);
+      AddItem(12, "Volume MSU", buf)->disabled = !msu;
       AddItem(6, "Riprendi MSU", YesNo(g_config.resume_msu))->disabled = !msu;
     }
     break;
@@ -1657,6 +1662,11 @@ static void Activate(int id, int dir) {
         Host_SetAudioFreq(msu & kMsuEnabled_Opuz ? 48000 : 44100);
       g_config.enable_msu = msu;
       ZeldaMsuSwitch(msu);
+    } else if (id == 12) {
+      g_config.msuvolume = (uint8)IntMin(IntMax(0, g_config.msuvolume + (dir < 0 ? -5 : 5)), 100);
+      IniValue v = { "[Sound]", "MSUVolume" };
+      snprintf(v.value, sizeof(v.value), "%d", g_config.msuvolume);
+      Config_WriteIniValues(&v, 1);
     } else if (id == 6) {
       g_config.resume_msu = !g_config.resume_msu;
     } else if (id == 7) {
@@ -2698,7 +2708,7 @@ static bool IsChoiceItem(int id) {
   case kPage_Interface: return id == 100;        // velocita' dei dialoghi
   case kPage_General: return id == kGfxInGame + 1 || id == 101;  // display mode, language
   // volume, MSU version, frequency, buffer
-  case kPage_Audio: return id == 0 || id == 4 || id == 9 || id == 10;
+  case kPage_Audio: return id == 0 || id == 4 || id == 9 || id == 10 || id == 12;
   case kPage_Controls: return id == 14;          // vibrazione
   }
   return false;

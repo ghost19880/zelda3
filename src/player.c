@@ -2024,6 +2024,7 @@ void PlayerHandler_15_HoldItem() {  // 8799ac
 }
 
 void Link_ReceiveItem(uint8 item, int chest_position) {  // 8799ad
+  HdRumble(kRumble_Item);
   if (link_auxiliary_state) {
     link_auxiliary_state = 0;
     link_incapacitated_timer = 0;
@@ -2454,6 +2455,7 @@ void HandleSwordControls() {  // 879d72
       g_hurricane_spin = (link_spin_attack_step_counter >= 96) ? 0x80 : 0;
       Link_ResetSwordAndItemUsage();
       link_spin_attack_step_counter = 0;
+      HdRumble(kRumble_SpinAttack);
       Link_ActivateSpinAttack();
     }
   }
@@ -2486,6 +2488,9 @@ void Player_Sword_SpinAttackJerks_HoldDown() {  // 879d9f
 
         if (link_spin_attack_step_counter >= 6 && (frame_counter & 3) == 0)
           AncillaSpawn_SwordChargeSparkle();
+        // the charge of the spin attack: a soft pulse, not every frame
+        if (link_spin_attack_step_counter >= 6 && (frame_counter & 15) == 0)
+          HdRumble(kRumble_SwordCharge);
 
         bool hurricane = HurricaneSpin_Unlocked();
         int lim = hurricane ? 96 : 64;  // (top of the charge)
@@ -2494,6 +2499,7 @@ void Player_Sword_SpinAttackJerks_HoldDown() {  // 879d9f
           if (link_spin_attack_step_counter == 96) {
             Link_ChargeReady();
             link_spin_attack_step_counter++;
+            HdRumble(kRumble_SwordCharged);
           }
           if ((frame_counter & 7) == 0)
             AncillaAdd_ChargedSpinAttackSparkle();
@@ -2505,6 +2511,7 @@ void Player_Sword_SpinAttackJerks_HoldDown() {  // 879d9f
           if (old < 48 && link_spin_attack_step_counter >= 48) {
             Link_ChargeReady();
             AncillaAdd_ChargedSpinAttackSparkle();
+            HdRumble(kRumble_SwordCharged);
           }
         }
       } else {
@@ -3670,6 +3677,7 @@ void LinkItem_Mirror() {  // 87a91a
     return;
   }
 
+  HdRumble(kRumble_Teleport);
   DoSwordInteractionWithTiles_Mirror();
 }
 

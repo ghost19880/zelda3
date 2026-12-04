@@ -2590,6 +2590,15 @@ void Sprite_GiveDamage(int k, uint8 dmg, uint8 r0_hit_timer) {  // 86edc5
     Sprite_PlaceWeaponTink(k);
     return;
   }
+  // a blow that really lands: rumble once per sprite per frame, so several
+  // hits on the same sprite in one frame do not stack pulses
+  if (dmg > 0) {
+    static uint8 last_hit_frame[16];
+    if (last_hit_frame[k] != frame_counter) {
+      last_hit_frame[k] = frame_counter;
+      HdRumble_Sprite(kRumble_EnemyHit, k);
+    }
+  }
   sprite_hit_timer[k] = r0_hit_timer;
   if (sprite_type[k] != 0x92 || sprite_C[k] >= 3) {
     uint8 sfx = sprite_flags[k] & 2 ? 0x21 :
@@ -2687,6 +2696,7 @@ void Sprite_MiniMoldorm_Recoil(int k) {  // 86eec8
     link_picking_throw_state = 0;
   }
   sprite_state[k] = 6;
+  HdRumble_Sprite(kRumble_EnemyDefeat, k);
 
   if (type == 0xc) {
     Sprite_Func3(k);

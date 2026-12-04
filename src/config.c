@@ -509,7 +509,8 @@ static bool HandleIniConfig(int section, const char *key, char *value) {
       g_config.msu_path = value;
       return true;
     } else if (StringEqualsNoCase(key, "MSUVolume")) {
-      return true;  // one volume for all the sound (Volume): the MSU follows it
+      g_config.msuvolume = (uint8)IntMin(IntMax(atoi(value), 0), 100);
+      return true;
     } else if (StringEqualsNoCase(key, "Volume")) {
       g_config.volume = (uint8)IntMin(IntMax(atoi(value), 0), 100);
       return true;

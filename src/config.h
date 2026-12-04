@@ -78,6 +78,7 @@ typedef struct Config {
   bool resume_msu;
   bool disable_frame_delay;
   bool vsync;  // wait for the screen refresh (on unless VSync = 0)
+  // Volume of the MSU music only, independent of Volume ([Sound] MSUVolume, 0-100)
   uint8 msuvolume;
   // Volume of all the sound, the MSU music included ([Sound] Volume, 0-100)
   uint8 volume;

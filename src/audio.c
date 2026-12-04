@@ -467,6 +467,7 @@ static float MsuTrackGain(int orig_track, int actual_track, const char *fname) {
 }
 
 static void MixToBuffer(MsuPlayer *mp, int16 *dst, const int16 *src, uint32 n) {
+  float user = g_config.msuvolume * (1.0f / 100);
   if (mp->volume != mp->volume_target) {
     float step = mp->volume < mp->volume_target ? mp->volume_step : -mp->volume_step;
     float new_vol = mp->volume + step * n;
@@ -478,10 +479,10 @@ static void MixToBuffer(MsuPlayer *mp, int16 *dst, const int16 *src, uint32 n) {
     }
     float vol = mp->volume;
     mp->volume = new_vol;
-    MixToBufferWithVolumeRamp(dst, src, curn, vol * mp->gain, step * mp->gain, new_vol * mp->gain);
+    MixToBufferWithVolumeRamp(dst, src, curn, vol * mp->gain * user, step * mp->gain * user, new_vol * mp->gain * user);
     dst += curn * 2, src += curn * 2, n -= curn;
   }
-  MixToBufferWithVolume(dst, src, n, mp->volume * mp->gain);
+  MixToBufferWithVolume(dst, src, n, mp->volume * mp->gain * user);
 }
 
 void MsuPlayer_Mix(MsuPlayer *mp, int16 *audio_buffer, int audio_samples) {
@@ -837,8 +838,8 @@ void ZeldaEnableMsu(uint8 enable) {
       fprintf(stderr, "Warning: MSU requires: AudioFreq = 44100\n");
   }
 
-  float volscale = g_config.msuvolume * (1.0f / 255 / 100);
-  float stepscale = g_config.msuvolume * (60.0f / 256 / 100) / g_config.audio_freq;
+  float volscale = 1.0f / 255;
+  float stepscale = (60.0f / 256) / g_config.audio_freq;
   for (size_t i = 0; i != countof(kVolumeTransitionStepFloat); i++) {
     kVolumeTransitionStepFloat[i] = kVolumeTransitionStep[i] * stepscale;
     kVolumeTransitionTargetFloat[i] = kVolumeTransitionTarget[i] * volscale;
