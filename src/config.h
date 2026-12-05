@@ -143,6 +143,10 @@ typedef struct Config {
   const char *link_graphics;
   char *memory_buffer;
   const char *shader;
+  // Path of the user's own shader (menu "Shader: Personalizado"), [Graphics]
+  // ShaderCustom. Kept apart from the active choice so that switching to a
+  // preset and back does not lose it
+  const char *shader_custom;
   const char *msu_path;
   const char *language;
 } Config;

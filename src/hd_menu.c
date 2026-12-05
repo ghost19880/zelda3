@@ -1533,6 +1533,9 @@ static void SaveSettings() {
   }
   AddIni(v, &n, "[Graphics]", "HdText", "%d", g_config.hd_text);
   AddIni(v, &n, "[Graphics]", "ModernText", "%d", g_config.modern_text);
+  AddIniStr(v, &n, "[Graphics]", "Shader", g_config.shader ? g_config.shader : "");
+  if (g_config.shader_custom && *g_config.shader_custom)
+    AddIniStr(v, &n, "[Graphics]", "ShaderCustom", g_config.shader_custom);
   AddIni(v, &n, "[Graphics]", "OfficialArtwork", "%d", g_config.official_artwork);
   AddIni(v, &n, "[Graphics]", "TriforceTitle", "%d", g_config.triforce_title);
   AddIni(v, &n, "[Graphics]", "Fullscreen", "%d", Host_GetDisplayMode());
@@ -1668,11 +1671,58 @@ static const char *PageTitle() {
   return "Opzioni";
 }
 
+// Shader choice in Grafica. None / Four Swords / CRT MIT / Personalizado.
+// No GPL presets are shipped: the CRT is our own (shaders/crt-mit, MIT).
+// "Personalizado" takes the path in [Graphics] ShaderCustom (or a Shader
+// value in the ini that is not one of the presets), so the user can point
+// to any .glsl / .glslp.
+typedef struct {
+  const char *name;
+  const char *path;
+} ShaderChoice;
+
+static const ShaderChoice kShaders[] = {
+  { "Nessuno", "" },
+  { "Four Swords", "shaders/foursword/foursword.glslp" },
+  { "CRT MIT", "shaders/crt-mit/crt-mit.glslp" },
+};
+enum { kShaderCount = (int)countof(kShaders), kShaderCustom = kShaderCount };
+
+// The path for "Personalizado": ShaderCustom first, then a Shader value of
+// the ini that is not a preset (an existing custom configuration)
+static const char *CustomShaderPath(void) {
+  if (g_config.shader_custom && *g_config.shader_custom)
+    return g_config.shader_custom;
+  if (g_config.shader && *g_config.shader) {
+    for (int i = 0; i < kShaderCount; i++)
+      if (!strcmp(g_config.shader, kShaders[i].path))
+        return NULL;
+    return g_config.shader;
+  }
+  return NULL;
+}
+
+static int ShaderIndex(const char *path) {
+  if (!path || !*path) return 0;
+  for (int i = 0; i < kShaderCount; i++)
+    if (!strcmp(path, kShaders[i].path)) return i;
+  return kShaderCustom;
+}
+
+static const char *ShaderName(const char *path) {
+  if (!path || !*path) return kShaders[0].name;
+  for (int i = 0; i < kShaderCount; i++)
+    if (!strcmp(path, kShaders[i].path)) return kShaders[i].name;
+  return "Personalizzato";
+}
+
 // Options that cannot be changed right now are not listed, so Activate
 // never receives them (DoAction rebuilds the list just before it)
 static bool GfxAvailable(int id) {
   if (!g_config.new_renderer && (id == 2 || id == 5 || id == 6 || (id >= 7 && id <= 17) || id == 23 || id == 24))
     return false;  // servono gli strati e lo spostamento della vista
+  if (id == 28 && !Host_IsOpenGL())
+    return false;  // the GLSL shaders are loaded by the OpenGL renderer only
   if (id == 24 && !Host_IsOpenGL())
     return false;  // the sharp Triforce is drawn by OpenGL only
   if (id == 19 && g_config.link_graphics)
@@ -1748,6 +1798,7 @@ static void AddGfx(int id, int off) {
   case 24: label = "Triforza e cristalli in 3D", value = YesNo(g_config.sharp_triforce); break;
   case 3: label = "Prestazioni nel titolo", value = YesNo(g_config.display_perf_title); break;
   case 25: label = "VSync", value = YesNo(g_config.vsync); break;
+  case 28: label = "Shader", value = ShaderName(g_config.shader); break;
   case 4: label = "Testo nitido nei dialoghi", value = YesNo(g_config.hd_text); break;
   case 22: label = "Testo moderno", value = YesNo(g_config.modern_text); break;
   case 5: label = "Fluidit\xc3\xa0 oltre i 60 Hz", value = YesNo(g_config.high_refresh); break;
@@ -1841,6 +1892,8 @@ static void BuildItemsRaw(void) {
     AddGfx(6, 0);
     AddGfx(2, 0);
     AddGfx(24, 0);
+    AddHeader("Shader");
+    AddGfx(28, 0);
     AddHeader("Stile e colori");
     AddGfx(26, 0);
     AddGfx(19, 0);
@@ -2049,6 +2102,27 @@ static void Activate(int id, int dir) {
       Host_SetPerfInTitle(!g_config.display_perf_title);
     } else if (id == 25) {
       Host_SetVSync(!g_config.vsync);
+    } else if (id == 28) {
+      // None / Four Swords / CRT MIT / Personalizado, left or right
+      int total = kShaderCustom + 1;
+      int i = (ShaderIndex(g_config.shader) + (dir < 0 ? total - 1 : 1)) % total;
+      const char *path;
+      if (i == kShaderCustom) {
+        path = CustomShaderPath();
+        if (!path) {
+          HdMenu_ShowMessage("Shader personalizzato: indica il percorso in ShaderCustom");
+          return;
+        }
+      } else {
+        path = kShaders[i].path;
+      }
+      g_config.shader = (path && *path) ? path : NULL;
+      if (i == kShaderCustom)
+        g_config.shader_custom = path;
+      if (Host_ReloadShader())
+        HdMenu_ShowMessage("Shader applicato");
+      else
+        HdMenu_ShowMessage("Shader non valido");
     } else if (id == 4 || id == 22) {
       // testo nitido e testo moderno: accenderne uno spegne l'altro
       bool *opt = id == 4 ? &g_config.hd_text : &g_config.modern_text;
@@ -3221,6 +3295,7 @@ static void DrawHudFrame(Canvas *cv, int x, int y, int cols, int rows) {
 // Voci con piu' di due valori: si scorrono con Sinistra e Destra
 static bool IsChoiceItem(int id) {
   switch (g_page) {
+  case kPage_Graphics: return id == 28;          // shader
   case kPage_Interface: return id == 100;        // velocita' dei dialoghi
   case kPage_General: return id == kGfxInGame + 1 || id == 101;  // display mode, language
   // volume, MSU version, frequency, buffer

@@ -1680,8 +1680,12 @@ bool Host_IsOpenGL() {
 }
 
 bool OpenGLRenderer_HasShader(void);
+bool OpenGLRenderer_ReloadShader(void);
 bool Host_HasShader() {
   return Host_IsOpenGL() && OpenGLRenderer_HasShader();
+}
+bool Host_ReloadShader() {
+  return Host_IsOpenGL() && OpenGLRenderer_ReloadShader();
 }
 
 uint32 Host_GetPpuRenderFlags() {

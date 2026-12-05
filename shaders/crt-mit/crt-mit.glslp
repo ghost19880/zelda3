@@ -1,0 +1,32 @@
+# CRT MIT - retro CRT look for zelda3 (engine GLSL loader).
+#
+# MIT licensed, written for this project: no GPL presets are shipped or
+# downloaded. See crt-mit.glsl for the licence header.
+#
+# 1 pass: scanlines on the game's lines, a slot or aperture-grille phosphor
+# mask on the output pixels, gamma correction and an optional soft curvature.
+# The parameters below can be edited with the game off; a line starting with
+# '#' is a comment. The "parameters" line must stay before the values.
+
+shaders = 1
+
+shader0 = crt-mit.glsl
+filter_linear0 = false
+
+parameters = "CRT_SCANLINE;CRT_SCANLINE_SHARP;CRT_MASK;CRT_MASK_TYPE;CRT_GAMMA;CRT_CURVATURE;CRT_BRIGHTNESS;CRT_VIGNETTE"
+
+# Scanlines
+CRT_SCANLINE       = 0.55
+CRT_SCANLINE_SHARP = 1.60
+
+# Phosphor mask: strength, then 0 = slot mask, 1 = aperture grille
+CRT_MASK      = 0.35
+CRT_MASK_TYPE = 0.00
+
+# Gamma and geometry
+CRT_GAMMA     = 2.20
+CRT_CURVATURE = 0.04
+
+# Light
+CRT_BRIGHTNESS = 1.00
+CRT_VIGNETTE   = 0.15
