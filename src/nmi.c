@@ -108,6 +108,8 @@ void WritePpuRegisters() {
   zelda_ppu_write(BG34NBA, 7);
 }
 
+bool g_sfx2_loud;
+
 static void Interrupt_NMI_AudioParts_Locked() {
   if (music_control == 0) {
 //    if (zelda_apu_read(APUI00) == last_music_control)
@@ -132,6 +134,8 @@ static void Interrupt_NMI_AudioParts_Locked() {
   }
   zelda_apu_write(APUI02, sound_effect_1);
   zelda_apu_write(APUI03, sound_effect_2);
+  zelda_apu_write_loud3(sound_effect_2 != 0 && g_sfx2_loud);
+  g_sfx2_loud = false;
   sound_effect_1 = 0;
   sound_effect_2 = 0;
 

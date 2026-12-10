@@ -173,6 +173,9 @@ bool HdFx_RoomScroll(void);
 // Si vede il gioco (HdFx_SceneModule 7, 9 o 11): unico controllo per acqua,
 // luci, particelle e ombre. *mod_out: il modulo della scena
 bool HdFx_InGameplay(int *mod_out);
+// Something of the lower floor (lower_floor: Link's level, ancilla_floor) is
+// drawn under the floor tiles: its HD effects stay under them too (FloorCovers)
+bool HdFx_UnderFloor(bool lower_floor);
 int HdFx_EndingScene(void);
 // Marca i pixel d'acqua (layer 7) per lo shader
 void HdFx_MarkWater(uint8 *pixels, int pitch, int width, int height, int bias_x, int bias_y);
@@ -316,5 +319,14 @@ void HdFx_HammerWaves(uint8 *pixels, int pitch, int width, int height, int bias_
 // blank): the PPU and the HD effects draw at 15 and the picture is dimmed at
 // the end (ZeldaDrawPpuFrame). For decisions, not for colours
 extern int g_hd_screen_bri;
+
+// GBA minor fixes: the darkness of the dark rooms covers every sprite, as on
+// GBA (on the SNES the sprites of palettes 0-3 stay in sight)
+bool HdFx_DarkCoversSprites(void);
+// One step of the game's palette fade (ApplyPaletteFilter_bounce): level
+// (0-31) of a color at full intensity after the step
+void HdFx_DarkPaletteFilterStep(int level);
+// Each frame: Link's colors back to normal once the fade is over
+void HdFx_DarkPaletteFilterCheck(void);
 
 #endif  // ZELDA3_HD_FX_H_

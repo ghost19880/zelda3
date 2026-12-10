@@ -362,6 +362,14 @@ static const uint8 kOverworldAreaSprcollSizes[192] = {
   4, 4, 2, 2, 2, 4, 4, 2, 4, 4, 2, 2, 2, 4, 4, 2,
 };
 static const uint16 kOam_ResetRegionBases[6] = {0x30, 0x1d0, 0, 0x30, 0x120, 0x140};
+// With the sprites sorted by floor, region D (lower floor, entries 12-47) can
+// fill up: a medallion's flames and four enemies of the room. The SNES then
+// starts again from one of 8 places in turn and the pieces of other sprites
+// are overwritten (broken enemies). What does not fit in region D takes the
+// unused end of region F (upper floor, entries 80-115), from the top down,
+// never over what region F gives from the bottom up: g_oam_spill_top is the
+// lowest entry taken there (Oam_GetBufferPosition)
+static uint16 g_oam_spill_top;
 static void Garnish17_GbaRockFlash(int k);
 static void GbaRock_Frame(void);
 static const uint8 kGarnish_OamMemSize[24] = {
@@ -1232,11 +1240,6 @@ void Sprite_Main() {  // 868328
   archery_game_out_of_arrows = 0;
   memset(g_sprite_oam_owner, 0xff, sizeof(g_sprite_oam_owner));
   memset(g_cached_oam_ref, 0, sizeof(g_cached_oam_ref));
-  // Nome del dungeon sullo schermo: nemici fermi (ma disegnati) con il blocco
-  // del gioco, finche' Link non si muove
-  uint8 saved_freeze = flag_unk1;
-  if (HdMenu_FreezeEnemies())
-    flag_unk1 = 1;
   for (int i = 15; i >= 0; i--) {
     cur_object_index = i;
     // Si segna quali voci OAM scrive ogni nemico (come per Link in
@@ -1249,7 +1252,7 @@ void Sprite_Main() {  // 868328
     // fotogrammi (soldato accanto a Link con la pietra pesante sollevata)
     static OamEnt full[128];
     static uint8 ext[128], real_f0[128];
-    uint16 region_base[6], region_wrap[6];
+    uint16 region_base[6], region_wrap[6], spill_top = g_oam_spill_top;
     memcpy(full, oam_buf, sizeof(full));
     memcpy(ext, g_ram + 0xa20, sizeof(ext));
     memcpy(real_f0, g_oam_real_f0, sizeof(real_f0));
@@ -1272,6 +1275,7 @@ void Sprite_Main() {  // 868328
       sound_effect_1 = sfx1, sound_effect_2 = sfx2;
       memcpy(oam_region_base, region_base, sizeof(region_base));
       memcpy(oam_alloc_arr1, region_wrap, sizeof(region_wrap));
+      g_oam_spill_top = spill_top;
     }
     for (int j = 0; j < 128; j++) {
       if (WORD(oam_buf[j].charnum) == 0xffff)
@@ -1282,7 +1286,6 @@ void Sprite_Main() {  // 868328
         g_sprite_oam_owner[j] = i;
     }
   }
-  flag_unk1 = saved_freeze;
   if (!player_is_indoors)
     GbaRock_Frame();
   Garnish_ExecuteLowerSlots();
@@ -1294,6 +1297,7 @@ void Sprite_Main() {  // 868328
 
 void Oam_ResetRegionBases() {  // 8683d3
   memcpy(oam_region_base, kOam_ResetRegionBases, 12);
+  g_oam_spill_top = 0x1d0;
 }
 
 // Fewer flashes (GBA): where the SNES runs an enemy through its palettes
@@ -1541,7 +1545,16 @@ bool Sprite_ReturnIfPhasingOut(int k) {  // 86d0ed
 }
 
 void Sprite_CheckAbsorptionByPlayer(int k) {  // 86d116
-  if (!sprite_delay_aux4[k] && Sprite_CheckDamageToPlayer_1(k))
+  if (sprite_delay_aux4[k])
+    return;
+  // As the GBA version: Link's body first, then the action hitbox that hits
+  // the enemies (Sprite_CheckDamageFromLink): any frame of the sword that
+  // hits, the spin attack, the Pegasus Boots dash and the bug net, on the
+  // same frames as the body. Hammer: no (types >= 0xd6). Not the fairy,
+  // which only checks the body (Sprite_E3_Fairy).
+  if (Sprite_CheckDamageToPlayer_1(k) ||
+      ((enhanced_features0 & kFeatures0_SwordAndItems) &&
+       !(((k ^ frame_counter) & 3) | sprite_hit_timer[k]) && Sprite_CheckDamageFromLink(k)))
     Sprite_HandleAbsorptionByPlayer(k);
 }
 
@@ -2275,7 +2288,8 @@ bool Sprite_CheckTileProperty(int k, int j) {  // 86e73c
       // Correzioni minori GBA (0x80c858c): i boss (sprite_flags & 2, come
       // Mothula) non prendono il danno delle punte, cosi' il colpo appena
       // ricevuto non va perso (Mothula spinto sulle punte restava illeso)
-      if (!((enhanced_features0 & kFeatures0_GbaMinorFixes) && (sprite_flags[k] & 2)))
+      // (always in the room of Mothula of the Palace of the Four Swords)
+      if (!(((enhanced_features0 & kFeatures0_GbaMinorFixes) || FsPalace_MothulaRoom()) && (sprite_flags[k] & 2)))
         Ancilla_CheckDamageToSprite_preset(k, 4);
       if (sprite_hit_timer[k]) {
         sprite_hit_timer[k] = 153;
@@ -2833,13 +2847,7 @@ bool Sprite_CheckDamageToLink_ignore_layer(int k) {  // 86f15c
   if (sprite_flags4[k]) {
     SpriteHitBox hitbox;
     Link_SetupHitBox(&hitbox);
-
-    // Set hitbox to the sword hitbox if the item type is an absorbable
-    // (qualunque spada: cuori, rupie, bombe, magia, frecce...)
-    if (sprite_type[k] >= 0xd8 && sprite_type[k] <= 0xe6 && (enhanced_features0 & kFeatures0_SwordAndItems) &&
-        link_sword_type >= 1 && link_sword_type <= 4)
-      Link_UpdateHitBoxWithSword(&hitbox);
-
+    // (items picked up with the sword: Sprite_CheckAbsorptionByPlayer)
     Sprite_SetupHitBox(k, &hitbox);
     carry = CheckIfHitBoxesOverlap(&hitbox);
   } else {
@@ -3052,7 +3060,8 @@ void Player_SetupActionHitBox(SpriteHitBox *hb) {  // 86f5e0
     if (!(link_item_in_hand & 10) && !(link_position_mode & 0x10)) {
       if (sign8(button_b_frames)) {
         int x = link_x_coord - 14;
-        int y = link_y_coord - 10;
+        // spin attack: on GBA the box is 5 pixels higher
+        int y = link_y_coord - ((enhanced_features0 & kFeatures0_SwordAndItems) ? 15 : 10);
         hb->r0_xlo = x;
         hb->r8_xhi = x >> 8;
         hb->r1_ylo = y;
@@ -3620,15 +3629,32 @@ static void GbaRock_Spawn(void) {
   }
 }
 
+// OAM entry of the rock flash, valid in the frame stamped in the frame field
+// (frame_counter | 0x100): HdFx_GreyBeforeRender paints it grey
+uint8 g_gba_rock_flash_oam;
+uint16 g_gba_rock_flash_frame;
+
 // Lampo della roccia colpita: la roccia sollevabile disegnata come sprite
 static void Garnish17_GbaRockFlash(int k) {
   Point16U pt;
   if (Garnish_ReturnIfPrepFails(k, &pt))
     return;
-  // casella e palette della roccia piccola sollevata (kThrowableScenery_Char,
-  // tipo 1) con il lampeggio dei nemici colpiti (palette | hit_timer * 2)
-  uint8 t = garnish_countdown[k];
-  SetOamHelper1(GetOamCurPtr(), pt.x, pt.y, 0x44, 0x2c | (t * 2 & 0xe), 2);
+  // The GBA draws the rock as a sprite only while its delay is above 7 (8
+  // frames, hit timer 15 down to 8, measured in mGBA): here the countdown
+  // runs 8 down to 1, so the GBA's hit timer is countdown + 7. With Fewer
+  // flashes it is the GBA's hit enemy: grey (HdFx_GreyBeforeRender) and 2
+  // pixels to the right on the frames the hit timer is odd; otherwise the
+  // SNES flash of a hit enemy (palette | hit_timer * 2).
+  // Tile and palette of the lifted small rock (kThrowableScenery_Char, type 1)
+  uint8 t = garnish_countdown[k] + 7;
+  OamEnt *oam = GetOamCurPtr();
+  if (enhanced_features0 & kFeatures0_DimFlashesGba) {
+    SetOamHelper1(oam, pt.x + (t & 1) * 2, pt.y, 0x44, 0x2c, 2);
+    g_gba_rock_flash_oam = (uint8)(oam - oam_buf);
+    g_gba_rock_flash_frame = frame_counter | 0x100;
+  } else {
+    SetOamHelper1(oam, pt.x, pt.y, 0x44, 0x2c | (t * 2 & 0xe), 2);
+  }
 }
 
 static void GbaRock_Hit(void) {
@@ -3670,7 +3696,9 @@ static void GbaRock_Hit(void) {
   // lo SNES disegna gli sprite una riga piu' in basso del fondale: con +16
   // il lampo stava un pixel sotto la roccia e la roccia sembrava spostarsi
   Garnish_SetY(g, r->y + 15);
-  garnish_countdown[g] = 16;  // hit_timer 16 della GBA
+  // drawn for 8 frames from the next one, as on GBA: an upper slot runs
+  // before GbaRock_Frame (next frame first), a lower one after it
+  garnish_countdown[g] = g >= 15 ? 9 : 10;
   garnish_sprite[g] = 0xff;
   garnish_floor[g] = r->floor;
   r->count++;
@@ -3699,9 +3727,10 @@ static void GbaRock_Frame(void) {
   }
   // scintille ogni 4 frame, a caso sulla roccia (GBA 0x80ca83c)
   if (!(frame_counter & 3)) {
-    // GBA: scintille da -3 a +12 rispetto alla roccia; lo SNES disegna gli
-    // sprite una riga piu' in basso, quindi qui y parte da -4
-    int ox = (GetRandomNumber() & 15) - 3, oy = (GetRandomNumber() & 15) - 4;
+    // GBA: sparkles from -2 to +13 from the rock on both axes (0x80ca58c,
+    // measured in mGBA); the SNES draws sprites one line lower, so here y
+    // starts from -3
+    int ox = (GetRandomNumber() & 15) - 2, oy = (GetRandomNumber() & 15) - 3;
     int j = GarnishAllocLimit(29);
     if (j >= 0) {
       garnish_type[j] = 5;
@@ -3729,9 +3758,10 @@ static void GbaRock_Frame(void) {
     return;
   SpriteHitBox hb;
   Player_SetupActionHitBox(&hb);
-  hb.r4_spr_xlo = r->x, hb.r10_spr_xhi = r->x >> 8;
+  // the GBA sprite has hit box 0 (flags4 0x40): 12x14 from x + 2
+  hb.r4_spr_xlo = r->x + 2, hb.r10_spr_xhi = (r->x + 2) >> 8;
   hb.r5_spr_ylo = r->y, hb.r11_spr_yhi = r->y >> 8;
-  hb.r6_spr_xsize = hb.r7_spr_ysize = 16;
+  hb.r6_spr_xsize = 12, hb.r7_spr_ysize = 14;
   if (CheckIfHitBoxesOverlap(&hb))
     GbaRock_Hit();
 }
@@ -4732,7 +4762,11 @@ uint8 Oam_GetBufferPosition(uint8 num, uint8 y) {  // 8dbb0a
   y >>= 1;
   uint16 p = oam_region_base[y], pstart = p;
   p += num;
-  if (p >= kOamGetBufferPos_Tab0[y]) {
+  if (y == 3 && p >= kOamGetBufferPos_Tab0[3] && sort_sprites_setting &&
+      g_oam_spill_top - num >= oam_region_base[5]) {
+    g_oam_spill_top -= num;  // region D full: the free end of region F
+    pstart = g_oam_spill_top;
+  } else if (p >= kOamGetBufferPos_Tab0[y] || (y == 5 && sort_sprites_setting && p > g_oam_spill_top)) {
     int j = oam_alloc_arr1[y]++ & 7;
     pstart = kOamGetBufferPos_Tab1[y * 8 + j];
   } else {

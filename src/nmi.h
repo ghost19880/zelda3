@@ -10,6 +10,8 @@ void NMI_ReadJoypads(uint16 joypad_input);
 void Joypad_IgnoreUntilReleased(uint8 l, uint8 h);
 // LT/RT held and pressed in this frame, as kJoypadL_L/kJoypadL_R
 extern uint8 joypad_lr2_last, filtered_joypad_lr2;
+// The sound_effect_2 of this frame plays at twice its volume (sent with it)
+extern bool g_sfx2_loud;
 void NMI_DoUpdates();
 // With the game stopped under the options menu: Link's tiles and the palette
 // waiting for the next NMI uploaded now, so the frame behind shows them

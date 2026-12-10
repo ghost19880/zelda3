@@ -72,8 +72,27 @@ static bool FsPalace_DoorwayShown(void) {
          dung_bg2[XY(kFsPalace_DoorX, kFsPalace_DoorY)] == 0xa25;
 }
 
+// And while Link comes out of the palace on the Pyramid with the option off
+// (turned off in the menu or the launcher while he was inside): until the
+// doorway is drawn again, or he would come out of the wall
+static bool s_leaving_palace;
+// The end of the fight has faded the screen to black: it stays so on the way out
+static bool s_finale_black;
+
 bool FsPalace_On(void) {
-  return g_config.four_swords_palace || FsPalace_LinkInside() || FsPalace_DoorwayShown();
+  return g_config.four_swords_palace || FsPalace_LinkInside() || FsPalace_DoorwayShown() ||
+         (s_leaving_palace && !player_is_indoors && overworld_screen_index == kFsPalace_DoorArea);
+}
+
+// The circle that closes on the way out of the palace after the end of the
+// fight: the screen stays black, as the GBA left it
+bool FsPalace_FinaleBlack(void) {
+  return s_finale_black;
+}
+
+// The doorway is drawn: FsPalace_DoorwayShown takes over
+void FsPalace_DoorwayDrawn(void) {
+  s_leaving_palace = false;
 }
 
 int FsPalace_Entrance(uint16 pos) {
@@ -149,8 +168,13 @@ bool FsPalace_MirrorWorks(void) {
 // Not tied to the option: turned off from the menu while Link is inside, he
 // still has to get out (room 0x88 has no exit data). No room of the palace
 // has any: the end of the fight takes Link out from room 0x8A too
+// The rooms are checked without FsPalace_On: LoadOverworldFromDungeon has
+// already cleared player_is_indoors, so with the option off FsPalace_LinkInside
+// no longer kept it on and Link came out at a random exit
 bool FsPalace_ExitLikeHouse(void) {
-  return dungeon_room_index == kHallRoom || FsPalace_IsRoom(dungeon_room_index);
+  s_leaving_palace = InList(kPalaceRooms, sizeof(kPalaceRooms), dungeon_room_index);
+  s_finale_black = false;
+  return s_leaving_palace;
 }
 
 // The palace stands on the Pyramid: its sprites take the main palettes of
@@ -246,14 +270,24 @@ static void ShowE9Stairs(void) {
 // Room tag 0x40 of the GBA (room 0xE9): once no enemy is left in the west
 // half of the room (even high byte of x), the jingle of a solved room and
 // the stairs out of the pit, and the tag is done. The GBA counts the sprites
-// as Sprite_CheckIfRoomIsClear does, only those of that half
+// as Sprite_CheckIfRoomIsClear does, only those of that half. The GBA plays
+// the jingle also when the half was already cleared on an earlier visit (its
+// enemies stay dead), e.g. arriving from the east stairs: here, as the SNES
+// does with shutters already open, the stairs then come back without it
+static bool s_west_half_enemies_seen;
+
 static void TagWestHalfCleared(int k) {
   for (int i = 15; i >= 0; i--)
-    if (sprite_state[i] && !(sprite_flags4[i] & 0x40) && !(sprite_x_hi[i] & 1))
+    if (sprite_state[i] && !(sprite_flags4[i] & 0x40) && !(sprite_x_hi[i] & 1)) {
+      s_west_half_enemies_seen = true;
       return;
-  if (!Sprite_CheckIfOverlordsClear())
+    }
+  if (!Sprite_CheckIfOverlordsClear()) {
+    s_west_half_enemies_seen = true;
     return;
-  sound_effect_2 = 0x1b;
+  }
+  if (s_west_half_enemies_seen)
+    sound_effect_2 = 0x1b;
   dung_hdr_tag[k] = 0;
   if (dungeon_room_index == 0xe9)
     ShowE9Stairs();
@@ -370,6 +404,7 @@ const uint16 *FsPalace_DoorInfo(int room, const uint16 *p) {
 // Sprites the SNES does not have (0xF5, 0xF6, 0xF8) are not in the lists
 const uint8 *FsPalace_Sprites(int room, const uint8 *p) {
   const FsRoom *r = RoomData(room);
+  s_west_half_enemies_seen = false;  // a room is being loaded
   return r ? r->sprites : p;
 }
 
@@ -758,57 +793,6 @@ enum { kPikitRoom = 0xe9, kPikitColors = 5 };
 
 uint8 FsPalace_SpriteAux5(uint8 pal) {
   return InRoom(kPikitRoom) ? kPikitColors : pal;
-}
-
-// On GBA the light cone of a dark room is a layer in front of the sprites:
-// no sprite shows in the dark. The SNES darkens only the sprites of palettes
-// 4-7 (color math), so the Bumpers (palette 2) stayed in sight. While Link
-// passes to another room the one left stays dark until it has faded out,
-// also when the new room is lit (dung_want_lights_out_copy, as in
-// DungeonTransition_RunFiltering): the room he goes to may be one of the
-// palace not made yet, so the list of the palace rooms is what counts
-bool FsPalace_DarkCoversSprites(void) {
-  if (main_module_index != 7 || !FsPalace_IsRoom(dungeon_room_index))
-    return false;
-  return dung_want_lights_out || (dung_want_lights_out_copy && submodule_index != 0);
-}
-
-// The fade of the game to and from a dark room leaves out the colors of Link,
-// his sword and his shield (0xD8-0xDF, 0xF0-0xFF): on the SNES Link stays in
-// sight in the black, here a strip of him showed beside the warp door while
-// the camera moved (from 0xE9 to 0xFC). On GBA the darkness covers him too.
-// His colors take the level that a color at full intensity has at that point
-// of the fade, from the aux palette each time (not step by step), so a fade
-// that does not end where it began (spiral stairs between a lit and a dark
-// room) cannot leave them wrong; FsPalace_PaletteFilterCheck puts them back
-// once the fade is over
-static bool g_fs_faded;
-
-static void FsPalace_SetFadedColors(int level) {
-  for (int i = 0xd8; i < 0x100; i++) {
-    if (i == 0xe0)
-      i = 0xf0;
-    uint16 a = aux_palette_buffer[i];
-    main_palette_buffer[i] = ((a & 0x1f) * level / 31) | ((a >> 5 & 0x1f) * level / 31) << 5 |
-                             ((a >> 10 & 0x1f) * level / 31) << 10;
-  }
-  flag_update_cgram_in_nmi++;
-}
-
-void FsPalace_PaletteFilterStep(int level) {
-  if (!FsPalace_DarkCoversSprites()) {
-    FsPalace_PaletteFilterCheck();
-    return;
-  }
-  g_fs_faded = true;
-  FsPalace_SetFadedColors(level);
-}
-
-void FsPalace_PaletteFilterCheck(void) {
-  if (g_fs_faded && !FsPalace_DarkCoversSprites()) {
-    g_fs_faded = false;
-    FsPalace_SetFadedColors(31);
-  }
 }
 
 // The guardian of the entrance hall (a GBA sprite of its own): the thief of
@@ -1297,6 +1281,10 @@ static bool MothulaVariant(void) {
   return InRoom(0xad);
 }
 
+bool FsPalace_MothulaRoom(void) {
+  return MothulaVariant();
+}
+
 static void MothulaCircle(int k) {
   sprite_ai_state[k] = 4;
   sprite_delay_main[k] = 0xff;
@@ -1460,6 +1448,13 @@ bool FsPalace_MothulaCopyKilled(int k) {
   Sprite_SpawnSuperficialBombBlast(k);
   sprite_state[k] = 0;
   return true;
+}
+
+// Mothula, his copies and the bees fly over the walls of the arena: the
+// highest sprite priority, or the walls of BG1 cover them
+void FsPalace_FlyerOverWalls(int k) {
+  if (MothulaVariant())
+    sprite_obj_prio[k] |= 0x30;
 }
 
 // The bees of a copy fly back to Mothula (slot 0) and vanish there
@@ -1738,6 +1733,10 @@ void FsPalace_BlindHeadBack(int k) {
     sprite_delay_main[0] = 255;
     sprite_hit_timer[0] = 255;
     flag_block_link_menu++;
+    // The sound of a dying boss (GBA 0x79). The hit just queued its own sound,
+    // which is dropped first, as the SNES does when a boss dies (the end of
+    // Sprite_MiniMoldorm_Recoil)
+    sound_effect_2 = 0;
     SpriteSfx_QueueSfx3WithPan(0, 0x22);
   }
 }
@@ -2888,6 +2887,25 @@ static void FinaleFlyPos(int k, int i, int n, int *x, int *y) {
   *x = fx >> 4, *y = fy >> 4;
 }
 
+// One frame of the GBA fade at the end of the fight (0x806AAD8): every
+// channel of every color 4 down. True once all of them are black
+static bool FinaleFadeStep(void) {
+  bool black = true;
+  for (int i = 0; i < 256; i++) {
+    uint16 c = main_palette_buffer[i];
+    int r = c & 0x1f, g = c >> 5 & 0x1f, b = c >> 10 & 0x1f;
+    r = r > 4 ? r - 4 : 0, g = g > 4 ? g - 4 : 0, b = b > 4 ? b - 4 : 0;
+    main_palette_buffer[i] = r | g << 5 | b << 10;
+    black &= (r | g | b) == 0;
+  }
+  flag_update_cgram_in_nmi++;
+  // black: the screen off too, or the HD lights of the torches would stay,
+  // also while the game closes its circle (FsPalace_FinaleBlack)
+  if (black)
+    INIDISP_copy = 0, s_finale_black = true;
+  return black;
+}
+
 static void CopyFinale(int k) {
   int step = sprite_A[k];
   if (step == 5) {
@@ -2915,9 +2933,12 @@ static void CopyFinale(int k) {
       music_control = 0x21;
     }
     if (t > 0x225) {
+      // the GBA fades every color to black first, not with the circle
+      if (!FinaleFadeStep())
+        return;
       // the GBA's scene of the end is still to be done: out of the palace,
-      // as through its door
-      link_force_hold_sword_up = 0;
+      // as through its door. Link keeps the sword up while the circle closes
+      // (the game would walk him on the spot): OpenSpotlight_Next2 clears it
       flag_is_link_immobilized = 0;
       flag_block_link_menu = 0;
       sprite_state[k] = 0;

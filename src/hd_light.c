@@ -8,6 +8,7 @@
 #include "variables.h"
 #include "snes/ppu.h"
 #include "hd_fx.h"
+#include "dungeon.h"
 #include "hd_burn.h"
 #include "hd_trans.h"
 #include "hd_world.h"
@@ -312,12 +313,13 @@ static void AddLight(float x, float y, float radius, float r, float g, float b) 
 // Fiamme del frame (sorgenti delle braci in hd_fx.c), in coordinate dello schermo
 HdFire g_hd_fire[kHdMaxFire];
 int g_hd_num_fire;
+static bool g_fire_low;  // the fires being added are of the lower floor (HdFire.low)
 
 static void AddFireLightDir(float x, float y, float radius, float r, float g, float b, float strength, int dir) {
   AddLight(x, y, radius, r, g, b);
   if (g_hd_num_fire < kHdMaxFire) {
     HdFire *f = &g_hd_fire[g_hd_num_fire++];
-    f->x = x, f->y = y, f->strength = strength, f->dir = (int8)dir;
+    f->x = x, f->y = y, f->strength = strength, f->dir = (int8)dir, f->low = g_fire_low;
   }
 }
 
@@ -405,7 +407,6 @@ static bool IsFireAncilla(int type, float *radius) {
   case 0x33: case 0x0e: case 0x0f: case 0x10: case 0x12:
     *radius = 60; return true;            // esplosioni
   case 0x34: *radius = 50; return true;   // fuoco del Bosco d'Ossa
-  case 0x3a: *radius = 80; return true;   // esplosione della super bomba
   }
   return false;
 }
@@ -525,6 +526,8 @@ static void CollectLights(const uint8 *pixels, int pitch, int height, int mod, b
   // Fuoco: fiamme, colpi di fuoco ed esplosioni
   for (int k = 0; k < kAncilla_Slots; k++) {
     float radius;
+    // an item of the lower floor: its embers stay under the floor tiles
+    g_fire_low = HdFx_UnderFloor(ancilla_floor[k] != 0);
     // Bomba: fa luce solo mentre esplode (fase 1-10), con un lampo che si spegne
     if (ancilla_type[k] == 0x07) {
       int phase = ancilla_item_to_link[k];
@@ -535,6 +538,26 @@ static void CollectLights(const uint8 *pixels, int pitch, int height, int mod, b
       float y = Ancilla_GetY(k) + 8 - cam_y;
       float m = dark ? 1.3f : 1.0f;
       AddFireLight(x, y, 74 * m * (0.6f + 0.4f * fade), 1.0f * fade * m, 0.75f * fade * m, 0.40f * fade * m, 2.0f * fade);
+      continue;
+    }
+    // Super bomb (Ancilla3A_BigBombExplosion): as Link's bomb, a flash fading
+    // over the same phases 1-10, larger, and embers from each of its nine
+    // explosions (drawn around their point, kSuperBombExplode_X/Y)
+    if (ancilla_type[k] == 0x3a) {
+      static const int8 kSuperX[9] = { 0, -16, 0, 16, -24, 24, -16, 0, 16 };
+      static const int8 kSuperY[9] = { 0, -16, -24, -16, 0, 0, 16, 24, 16 };
+      int phase = ancilla_item_to_link[k];
+      if (phase < 1 || phase > 10)
+        continue;
+      float fade = 1.0f - (phase - 1) / 11.0f;
+      float x = Ancilla_GetX(k) - cam_x + ext;
+      float y = Ancilla_GetY(k) - cam_y;
+      float m = dark ? 1.3f : 1.0f;
+      AddFireLight(x, y, 110 * m * (0.6f + 0.4f * fade), 1.0f * fade * m, 0.75f * fade * m, 0.40f * fade * m, 2.0f * fade);
+      for (int i = 1; i < 9 && g_hd_num_fire < kHdMaxFire; i++) {
+        HdFire *f = &g_hd_fire[g_hd_num_fire++];
+        f->x = x + kSuperX[i], f->y = y + kSuperY[i], f->strength = 1.5f * fade, f->dir = 0, f->low = g_fire_low;
+      }
       continue;
     }
     if (!IsFireAncilla(ancilla_type[k], &radius))
@@ -551,6 +574,27 @@ static void CollectLights(const uint8 *pixels, int pitch, int height, int mod, b
     else
       AddFireLight(x, y, radius, 0.55f, 0.32f, 0.10f, 0.6f);
   }
+  // The enemies' bombs going off (sprite 0x4a, sprite_C 2: the explosion of
+  // a bomb with a fuse) light up and throw embers as Link's: the explosion
+  // lasts sprite_delay_aux1 31 -> 0, the flash fades over it as Link's over
+  // its phases 1-10. The blasts with no bomb (sprite_C 3,
+  // Sprite_SpawnSuperficialBombBlast: Helmasaur's mask...) stay as they were
+  for (int k = 0; k < 16; k++) {
+    if (!sprite_state[k] || sprite_type[k] != 0x4a || sprite_C[k] != 2)
+      continue;
+    int d = sprite_delay_aux1[k];
+    if (d < 4)
+      continue;
+    float fade = (d - 3) / 28.0f;
+    if (fade > 1)
+      fade = 1;
+    g_fire_low = HdFx_UnderFloor(sprite_floor[k] != 0);
+    float x = Sprite_GetX(k) + 8 - cam_x + ext;
+    float y = Sprite_GetY(k) - sprite_z[k] + 8 - cam_y;
+    float m = dark ? 1.3f : 1.0f;
+    AddFireLight(x, y, 74 * m * (0.6f + 0.4f * fade), 1.0f * fade * m, 0.75f * fade * m, 0.40f * fade * m, 2.0f * fade);
+  }
+  g_fire_low = false;
   // Cespugli ed erba in fiamme (hd_burn.c): un po' di luce calda e le braci
   if (HdFx_OutdoorScene(mod)) {
     const HdBurnTile *tiles;
@@ -1235,6 +1279,13 @@ void HdLight_Apply(uint8 *pixels, int pitch, int width, int height, int bias_x, 
     target_sub = kTorchSub[lit < 3 ? lit : 3];
     if (all_lit)
       target = 1.0f, target_sub = 0.0f;
+    // GBA minor fixes: the GBA's light, the room multiplied by 1 - fixed / 16
+    // (50% with one torch, 75% with two, 7/8 in room 0x55), no contrast, and
+    // only the third torch lights it completely, as on GBA
+    if (enhanced_features0 & kFeatures0_GbaMinorFixes) {
+      target = 1.0f - IntMin(Dungeon_LitTorchesColor(lit < 3 ? lit : 3), 16) / 16.0f;
+      target_sub = 0.0f;
+    }
     if (target < dark_ambient)
       target = dark_ambient;
   } else if (mod == 7) {

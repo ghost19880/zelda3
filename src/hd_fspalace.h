@@ -12,6 +12,8 @@ enum {
 
 // The option, always on while Link is inside the palace
 bool FsPalace_On(void);
+void FsPalace_DoorwayDrawn(void);
+bool FsPalace_FinaleBlack(void);
 bool FsPalace_LinkInside(void);
 // Overworld: the door in the wall of the Pyramid (area 0x5B), drawn by
 // Overworld_FourSwordsPalace in overworld.c
@@ -110,13 +112,6 @@ bool FsPalace_Guard(int k);
 // Room 0xE9: the Pikits that stand in for the Like Likes, with their own
 // colors in the left half of sprite palette 5 (that the room does not use)
 uint8 FsPalace_SpriteAux5(uint8 pal);
-// The darkness of the dark rooms covers every sprite, as on GBA
-bool FsPalace_DarkCoversSprites(void);
-// One step of the game's palette fade (ApplyPaletteFilter_bounce): level
-// (0-31) of a color at full intensity after the step
-void FsPalace_PaletteFilterStep(int level);
-// Each frame: Link's colors back to normal once the fade is over
-void FsPalace_PaletteFilterCheck(void);
 bool FsPalace_DrawArrghi(int k);
 // The rest of Arrghus of room 0xCD: speed after landing, swimming states
 // 5-7 (true if handled), the puffs' timers and frames, and the Kyamerons
@@ -161,7 +156,11 @@ bool FsPalace_MothulaOam(void);
 bool FsPalace_MothulaShadow(struct PrepOamCoordsRet *info);
 bool FsPalace_MothulaCopyKilled(int k);
 bool FsPalace_BeeBack(int k);
+void FsPalace_FlyerOverWalls(int k);
 bool FsPalace_MothulaBeam(int k);
+// Mothula of room 0xAD is always the GBA one, whatever the GBA fixes:
+// Golden Sword damage, no damage from the spikes
+bool FsPalace_MothulaRoom(void);
 // Blind of room 0xEC (sprite_main.c, dungeon.c): the variant is on, setup
 // (true if handled), Link's uncle before the fight (states 8-10, drawn: true
 // if handled), colours, heads sent back by the sword (true if handled),

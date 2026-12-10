@@ -11,6 +11,7 @@
 #include "hud_it.h"
 #include "hd_fspalace.h"
 #include "dungeon.h"
+#include "hd_fx.h"
 
 // Allow this to be overwritten
 uint16 kGlovesColor[2] = {0x52f6, 0x376};
@@ -346,8 +347,8 @@ static int PaletteFilter_FullLevel(int steps) {
 }
 
 void ApplyPaletteFilter_bounce() {
-  // Palace of the Four Swords: Link's colors follow the fade too
-  FsPalace_PaletteFilterStep(PaletteFilter_FullLevel(
+  // GBA minor fixes: in a fade to or from a dark room Link's colors follow it
+  HdFx_DarkPaletteFilterStep(PaletteFilter_FullLevel(
       (palette_filter_countdown & 0xff) + (darkening_or_lightening_screen ? 0 : 1)));
 
   const uint16 *load_ptr = kPaletteFilteringBits + (palette_filter_countdown >= 0x10);
@@ -1778,7 +1779,7 @@ void Dungeon_HandleTranslucencyAndPalette() {  // 82a1e9
     CGADSUB_copy = a;
     torch = 3;
   }
-  overworld_fixed_color_plusminus = kLitTorchesColorPlus[torch];
+  overworld_fixed_color_plusminus = Dungeon_LitTorchesColor(torch);
   palette_filter_countdown = 31;
   mosaic_target_level = 0;
   darkening_or_lightening_screen = 2;

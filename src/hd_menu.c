@@ -3284,11 +3284,16 @@ static void GbaText(Canvas *cv, int x, int y, const char *s, int pass) {
 
 static const DungeonEntry *g_dungeon_name;
 static bool g_dungeon_name_armed;
-static uint16 g_dungeon_name_x, g_dungeon_name_y;
 // Suono di un cartello quando compare il nome: le lettere (12) per tre
 // fotogrammi di fila e, 26 fotogrammi dopo, il colpo di fine testo (0x24)
 static int g_dungeon_name_tick;
-static bool g_dungeon_name_held;  // tasto tenuto mentre la scritta aspettava (HdMenu_FilterInput)
+// As on GBA (0x812aca0) the place of the name is chosen once, on the first
+// frame it shows: in the lower part of the screen when Link is in the upper
+// part, else near the centre
+static bool g_dungeon_name_low;
+// Frames the game stays paused from the button that removed the name: in
+// mGBA a direction pressed to remove it moves Link two frames later
+static int g_dungeon_name_closing;
 
 // Da Module_PreDungeon: come su GBA (0x806f2c4) il nome dipende solo dal
 // dungeon caricato, quindi compare da ogni porta, ripartendo dopo la morte e
@@ -3297,7 +3302,8 @@ void HdMenu_ShowDungeonName(void) {
   g_dungeon_name = NULL;
   g_dungeon_name_armed = false;
   g_dungeon_name_tick = 0;
-  g_dungeon_name_held = false;
+  g_dungeon_name_low = false;
+  g_dungeon_name_closing = 0;
   uint16 i = cur_palace_index_x2 >> 1;
   if (cur_palace_index_x2 != 0xff && i < countof(kDungeons) && kDungeons[i].banner)
     g_dungeon_name = &kDungeons[i];
@@ -3315,17 +3321,18 @@ static int GbaTextWidth(const char *s) {
   return w;
 }
 
-// Riga di testo centrata, con il contorno
-static void GbaTextCentered(Canvas *cv, int y, const char *s) {
-  int x = (cv->width - GbaTextWidth(s)) / 2;
+// Riga di testo centrata, con il contorno (dx: pixels right of the centre)
+static void GbaTextCentered(Canvas *cv, int dx, int y, const char *s) {
+  int x = (cv->width - GbaTextWidth(s)) / 2 + dx;
   GbaText(cv, x, y, s, 0);
   GbaText(cv, x, y, s, 1);
 }
 
-// Dopo ogni frame: la scritta resta finche' Link non si muove dal punto in cui
-// e' comparso nel dungeon (per esempio su un nastro) o non si preme un tasto
-// (HdMenu_FilterInput)
+// Dopo ogni frame: la scritta resta finche' non si preme un tasto
+// (HdMenu_FilterInput); intanto il gioco e' fermo (HdMenu_DungeonNamePause)
 static void UpdateDungeonName(void) {
+  if (g_dungeon_name_closing)
+    g_dungeon_name_closing--;
   if (!(HdMenu_Features0() & kFeatures0_DungeonNames))
     g_dungeon_name = NULL;
   if (!g_dungeon_name)
@@ -3334,16 +3341,23 @@ static void UpdateDungeonName(void) {
   // Entrata e caricamento: si aspetta il dungeon
   if (mod == 15 || mod == 6)
     return;
-  if (mod != 7) {
+  if (mod != 7)
     g_dungeon_name = NULL;
-  } else if (!g_dungeon_name_armed) {
+  else
     g_dungeon_name_armed = true;
-    g_dungeon_name_x = link_x_coord;
-    g_dungeon_name_y = link_y_coord;
-  } else if (link_x_coord != g_dungeon_name_x || link_y_coord != g_dungeon_name_y) {
-    g_dungeon_name = NULL;
-  }
   if (g_dungeon_name && g_dungeon_name_armed && submodule_index == 0 && (INIDISP_copy & 0x8f) == 0x0f) {
+    if (g_dungeon_name_tick == 0) {
+      // 0x812aca0: low when (Link y - camera y) <= 0x5b on the 160 GBA rows.
+      // The GBA camera (measured in mGBA) keeps Link 76 rows from the top and
+      // stops at the edges of the room, the lower one 64 rows below the SNES
+      // one (same bottom of the room on a screen 64 rows shorter): entering
+      // from the bottom door Link is 136 rows down and the name is central
+      int q = quadrant_fullsize_y >> 1;
+      int top = room_bounds_y.v[q], bottom = room_bounds_y.v[q + 2] + 64;
+      int cam = link_y_coord - 76;
+      cam = cam > bottom ? bottom : cam < top ? top : cam;
+      g_dungeon_name_low = (uint16)(link_y_coord - cam) <= 0x5b;
+    }
     if (g_dungeon_name_tick < 3)
       sound_effect_2 = 12;
     else if (g_dungeon_name_tick == 28)
@@ -3356,65 +3370,51 @@ bool HdMenu_FreezeEnemies(void) {
   return g_dungeon_name && g_dungeon_name_armed && main_module_index == 7;
 }
 
-// Con la scritta sullo schermo e' fermo anche Link: il primo tasto (passo,
-// spada, oggetto) toglie solo la scritta e non arriva al gioco finche' non si
-// lasciano tutti i tasti; dal tasto dopo Link si muove. Chi entra tenendo
-// premuta la freccia si ferma appena dentro (l'input si ignora anche mentre lo
-// schermo si schiarisce) e vede la scritta: quella freccia conta gia' come primo
-// tasto, quindi lasciata e ripremuta toglie la scritta e muove subito Link.
-// Every button, Start and Select included, works this way (the map does not
-// open at a dungeon entrance anyway); L and R only when they do something
-// ("Switch items with L and R" or "L and R buttons for items")
-static bool g_dungeon_name_swallow;
+static bool DungeonNameVisible(void) {
+  return HdMenu_FreezeEnemies() && submodule_index == 0 && (INIDISP_copy & 0x8f) == 0x0f;
+}
+
+// As on GBA the name is a message (module 0x0E, submodule 2): while it shows,
+// and on the frame of the button that removes it, the whole game is paused
+bool HdMenu_DungeonNamePause(void) {
+  return main_module_index == 7 && submodule_index == 0 &&
+         (DungeonNameVisible() || g_dungeon_name_closing);
+}
+
+// As on GBA every button removes the name when it is pressed (one held from
+// before does not). That frame the game reads the buttons but is still paused,
+// so a press is used up as on GBA (A does not swing the sword, Start does not
+// open the menu), while a direction held on moves Link from the next frame.
+// While the screen lights up entering (submodule 15) and while the name waits
+// the game gets no buttons (a held direction moved Link on the last frame)
 static int g_dungeon_name_prev_inputs;
 
 int HdMenu_FilterInput(int inputs) {
-  if (g_dungeon_name && main_module_index == 7 &&
-      !(enhanced_features0 & kFeatures0_SwitchLR) && !Hud_ItemOnLR())
-    inputs &= ~(1 << 10 | 1 << 11);  // L, R (kKbdRemap in main.c)
-  // LT, RT: in the game only "Switch items with L and R" uses them
-  if (g_dungeon_name && main_module_index == 7 && !(enhanced_features0 & kFeatures0_SwitchLR))
-    inputs &= ~(1 << 12 | 1 << 13);
   int pressed = inputs & ~g_dungeon_name_prev_inputs;
   g_dungeon_name_prev_inputs = inputs;
-  if (g_dungeon_name_swallow) {
-    if (inputs)
-      return 0;
-    g_dungeon_name_swallow = false;
-  }
-  // sottomodulo 15: lo schermo si schiarisce entrando (la freccia tenuta
-  // spostava Link proprio nell'ultimo fotogramma)
   if (!g_dungeon_name || main_module_index != 7 || (submodule_index != 0 && submodule_index != 15))
     return inputs;
-  bool visible = g_dungeon_name_armed && submodule_index == 0 && (INIDISP_copy & 0x8f) == 0x0f;
-  if (!visible || (inputs & ~pressed)) {
-    // si aspetta la scritta, o si tiene un tasto premuto da prima
-    if (inputs)
-      g_dungeon_name_held = true;
-    return 0;
-  }
-  if (!pressed)
+  if (!DungeonNameVisible() || !pressed)
     return 0;
   g_dungeon_name = NULL;
-  if (g_dungeon_name_held) {
-    g_dungeon_name_held = false;
-    return inputs;
-  }
-  g_dungeon_name_swallow = true;
-  return 0;
+  g_dungeon_name_closing = 2;
+  return inputs;
 }
 
 static void DrawDungeonEntryName(Canvas *cv) {
-  if (!HdMenu_FreezeEnemies() || submodule_index != 0 || (INIDISP_copy & 0x8f) != 0x0f)
+  if (!DungeonNameVisible())
     return;  // ancora in dissolvenza o in un passaggio
-  // Come su GBA: il nome poco sopra il centro, il livello una riga sopra
+  // As on GBA: the name just above the centre, or 40 rows lower and 8 pixels
+  // to the left (its spaces put it about 4 pixels right of the centre, and the
+  // low window 4 pixels left), the level one line above
   // (on the 224 game rows: with extend_y the 16 extra rows are below them)
-  int y = 224 / 2 - 1;
-  GbaTextCentered(cv, y, Tr(g_dungeon_name->name));
+  int y = 224 / 2 - 1 + (g_dungeon_name_low ? 40 : 0);
+  int dx = g_dungeon_name_low ? -4 : 4;
+  GbaTextCentered(cv, dx, y, Tr(g_dungeon_name->name));
   if (g_dungeon_name->level) {
     char buf[16];
     snprintf(buf, sizeof(buf), "%s %d", HudIt_Active() ? "Livello" : HudEs_Active() ? "Nivel" : HudFr_Active() ? "Niveau" : "Level", g_dungeon_name->level);
-    GbaTextCentered(cv, y - 16, buf);
+    GbaTextCentered(cv, dx, y - 16, buf);
   }
 }
 

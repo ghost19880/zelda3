@@ -1447,8 +1447,8 @@ static void ZeldaDrawPpuFrameWith(uint8 *pixel_buffer, size_t pitch, uint32 rend
   // caso (anche chiome d'albero davanti a Link); il fondale arriva dalle
   // immagini delle aree, quindi gli sprite vanno sempre davanti
   g_zenv.ppu->objOnTop = HdWorld_BackgroundFromImages();
-  g_zenv.ppu->objMathAll = FsPalace_DarkCoversSprites();
-  FsPalace_PaletteFilterCheck();
+  g_zenv.ppu->objMathAll = HdFx_DarkCoversSprites();
+  HdFx_DarkPaletteFilterCheck();
   // old area of a scroll passage: what the area change loaded, before the
   // VRAM patches below
   HdTrans_OldAreaPrepare();

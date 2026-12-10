@@ -1596,7 +1596,7 @@ bool Ancilla_CheckSpriteCollision_Single(int k, int j) {  // 888dae
   if (sprite_defl_bits[j] & 0x10) {
     static const uint8 kAncilla_CheckSpriteColl_Dir[4] = {2, 3, 0, 1};
     ancilla_dir[k] &= 3;
-    if (ancilla_dir[k] == kAncilla_CheckSpriteColl_Dir[ancilla_dir[k]])
+    if (ancilla_dir[k] == kAncilla_CheckSpriteColl_Dir[sprite_D[j] & 3])  // the sprite's facing, as on SNES
       goto return_true_set_alert;
   }
 
@@ -1853,6 +1853,10 @@ void Ancilla05_Boomerang(int k) {  // 8890fc
     link_y_coord = WORD(ancilla_A[k]);
   }
 
+  // As the GBA version: the Magic Boomerang acts on its tile before moving,
+  // and what it cuts does not change its flight
+  Boomerang_CutGrass(k);
+
   if (ancilla_y_vel[k])
     ancilla_y_vel[k] += ancilla_K[k];
   Ancilla_MoveY(k);
@@ -1861,17 +1865,15 @@ void Ancilla05_Boomerang(int k) {  // 8890fc
     ancilla_x_vel[k] += ancilla_K[k];
   Ancilla_MoveX(k);
   hit_spr = Ancilla_CheckSpriteCollision(k);
-  int cut = Boomerang_CutGrass(k);
 
   if (!ancilla_item_to_link[k]) {
     if (g_boom_hover) {
       // waiting in mid-air (FsaItems): back when the button is let go
       if (!g_boom_held)
         g_boom_hover = false, ancilla_item_to_link[k] = 1;
-    // dopo un cespuglio che nascondeva qualcosa torna indietro (e lo raccoglie)
-    } else if (hit_spr >= 0 || cut > 0) {
+    } else if (hit_spr >= 0) {
       ancilla_item_to_link[k] ^= 1;
-    } else if (cut < 0 && Ancilla_CheckTileCollision(k)) {
+    } else if (Ancilla_CheckTileCollision(k)) {
       AncillaAdd_BoomerangWallClink(k);
       Ancilla_Sfx2_Pan(k, (ancilla_tile_attr[k] == 0xf0) ? 6 : 5);
       ancilla_item_to_link[k] ^= 1;
@@ -2663,9 +2665,8 @@ static bool Arrow_SmashPot(int k) {
   int d = ancilla_dir[k] & 3;
   uint16 x = Ancilla_GetX(k) + kArrowTip_X[d];
   uint16 y = Ancilla_GetY(k) + kArrowTip_Y[d];
-  if ((uint16)(y - BG2VOFS_copy2) >= 224 || (uint16)(x - BG2HOFS_copy2) >= 256)
-    return false;
-  return Ancilla_SmashPotAt(k, x, y);
+  // as on GBA (0x811a7f8): on Link's floor, wherever the arrow is
+  return Dungeon_SmashPotAtPos((link_is_on_lower_level ? 0x1000 : 0) + ((x & 0x1f8) >> 3) + ((y & 0x1f8) << 3));
 }
 
 // Bow as in Four Swords Adventures (FsaItems): arrows shot with the bow fully
@@ -3193,7 +3194,7 @@ void Ancilla17_ShovelDirt(int k) {  // 88a9a9
   Ancilla_PrepOamCoord(k, &pt);
   OamEnt *oam = GetOamCurPtr();
   if (!ancilla_timer[k]) {
-    ancilla_timer[k] = (enhanced_features0 & kFeatures0_GbaMinorFixes) ? 6 : 8;
+    ancilla_timer[k] = (enhanced_features0 & kFeatures0_SwordAndItems) ? 6 : 8;
     if (++ancilla_item_to_link[k] == 2) {
       ancilla_type[k] = 0;
       return;
@@ -3201,8 +3202,17 @@ void Ancilla17_ShovelDirt(int k) {  // 88a9a9
   }
   int b = ancilla_item_to_link[k];
   int j = b + ((link_direction_facing == 4) ? 0 : 2);
-  pt.x += kShovelDirt_XY[j * 2 + 1];
-  pt.y += kShovelDirt_XY[j * 2 + 0];
+  // Sword and items as on GBA: the dirt flies from the tile dug in front of
+  // Link facing up or down
+  static const int8 kShovelDirt_GbaUpDown_XY[8] = {-6, 0, 2, -24, 20, 0, 2, -26};
+  if (link_direction_facing < 4 && (enhanced_features0 & kFeatures0_SwordAndItems)) {
+    j = (link_direction_facing >> 1) * 2 + b;
+    pt.x += kShovelDirt_GbaUpDown_XY[j * 2 + 1];
+    pt.y += kShovelDirt_GbaUpDown_XY[j * 2 + 0];
+  } else {
+    pt.x += kShovelDirt_XY[j * 2 + 1];
+    pt.y += kShovelDirt_XY[j * 2 + 0];
+  }
   for (int i = 0; i < 2; i++) {
     Ancilla_SetOam(oam, pt.x + i * 8, pt.y, kShovelDirt_Char[b] + i, 4 | HIBYTE(oam_priority_value), 0);
     oam = Ancilla_AllocateOamFromCustomRegion(oam + 1);
@@ -3941,6 +3951,16 @@ void Powder_ApplyDamageToSprites(int k) {  // 88bb58
     if (!CheckIfHitBoxesOverlap(&hb))
       continue;
 
+    // Enemy damage as on GBA (0x8119258): the powder does nothing to a
+    // Cucco but change the one of room 1 (sprite_head_dir 1, as below),
+    // while here it hit the others (and in room 14 changed them as a Buzzblob)
+    if (g_config.gba_damage && sprite_type[j] == 0xb) {
+      if (player_is_indoors && dungeon_room_index2 == 1) {
+        sprite_head_dir[j] = 1;
+        Sprite_SpawnPoofGarnish(j);
+      }
+      continue;
+    }
     if ((a = sprite_type[j]) != 0xb || (a = player_is_indoors) == 0 || (a = dungeon_room_index2 - 1) != 0) {
       if (a != 0xd) {
         Ancilla_CheckDamageToSprite_preset(j, 10);
@@ -6864,10 +6884,19 @@ void Ancilla_AddHitStars(uint8 a, uint8 y) {  // 898024
       j = link_direction_facing != 4 ? 1 : 0;
     }
     ancilla_step[k] = j;
-    int t = link_x_coord + kShovelHitStars_X2[j];
+    int sx = kShovelHitStars_XY[j * 2 + 1], sy = kShovelHitStars_XY[j * 2 + 0], sx2 = kShovelHitStars_X2[j];
+    // Sword and items as on GBA: the shovel facing up or down hits the hard
+    // ground in front of Link (y, x, x of the mirrored star)
+    static const int8 kShovelHitStars_GbaUpDown[2][3] = { {-4, 0, 9}, {21, 5, 13} };
+    if (!link_item_in_hand && link_position_mode && link_direction_facing < 4 &&
+        (enhanced_features0 & kFeatures0_SwordAndItems)) {
+      const int8 *p = kShovelHitStars_GbaUpDown[link_direction_facing >> 1];
+      sy = p[0], sx = p[1], sx2 = p[2];
+    }
+    int t = link_x_coord + sx2;
     ancilla_A[k] = t;
     ancilla_B[k] = t >> 8;
-    Ancilla_SetXY(k, link_x_coord + kShovelHitStars_XY[j * 2 + 1], link_y_coord + kShovelHitStars_XY[j * 2 + 0]);
+    Ancilla_SetXY(k, link_x_coord + sx, link_y_coord + sy);
   }
 }
 
@@ -7508,7 +7537,8 @@ void AncillaAdd_BushPoof(uint16 x, uint16 y) {  // 8991c3
   if (!(link_item_in_hand & 0x40))
     return;
   // Spada e oggetti: come su GBA la Polvere Magica rompe cespugli e vasi
-  // come la spada, con i soli resti e senza la nuvola
+  // come la spada, con i soli resti e senza la nuvola (checked in mGBA: no
+  // cloud over a bush cut with the powder)
   if (enhanced_features0 & kFeatures0_SwordAndItems)
     return;
   int k = Ancilla_AddAncilla(0x3f, 4);

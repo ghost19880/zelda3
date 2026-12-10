@@ -25,7 +25,7 @@
 #include "player.h"
 
 static bool FloorCovers(int x, int y);
-static bool UnderFloor(bool lower_floor);
+static int SuperBombScale(uint8 fc);
 
 const uint16 *Dungeon_GetObjectTiles(int subtype, int idx);
 
@@ -357,7 +357,7 @@ void HdFx_BoomerangGhost(int wx, int wy, int tile, uint8 flags) {
   g->x = (int16)wx, g->y = (int16)wy;
   g->age = 0;
   g->on = any;
-  g->low = UnderFloor(link_is_on_lower_level);  // Link's boomerang, on his floor
+  g->low = HdFx_UnderFloor(link_is_on_lower_level);  // Link's boomerang, on his floor
 }
 
 static void DrawBoomerangGhosts(uint8 *pixels, int pitch, int width, int height, int bias_x, int bias_y) {
@@ -698,7 +698,7 @@ void HdFx_HammerWave(int wx, int wy, bool charged) {
   w->age = 0;
   w->on = true;
   w->charged = charged;
-  w->low = UnderFloor(link_is_on_lower_level);
+  w->low = HdFx_UnderFloor(link_is_on_lower_level);
 }
 
 // Drawn after the HD water, the fog and the other HD effects (zelda_rtl.c):
@@ -862,7 +862,7 @@ static bool FloorCovers(int x, int y) {
 // Something of the lower floor (Link, his items, a bomb) is drawn under the
 // floor tiles (priority 1), except where that layer is over the floor
 // (FsPalace_LowerLayerOverFloor): its HD effects as well
-static bool UnderFloor(bool lower_floor) {
+bool HdFx_UnderFloor(bool lower_floor) {
   return player_is_indoors && lower_floor && !FsPalace_LowerLayerOverFloor();
 }
 
@@ -1032,10 +1032,43 @@ static void DrawFuseSmoke(uint8 *pixels, int pitch, int width, int height, int c
   }
 }
 
-// Once per game frame: every bomb of Link with a burning fuse (also carried
-// or thrown) sends up a puff every kFusePuffEvery frames and a few sparks.
-// The fuse bends to the right: its tip is 6 pixels right of and 6 up from
-// the bomb's point (Bomb_Draw, sprite pixels measured with ztest)
+// The burning fuse with its tip at world tx, ty: a puff every kFusePuffEvery
+// frames (seed: the bomb's slot, so the bombs do not puff together) and a
+// few sparks. false when there is no room for more particles
+static bool SpawnFuse(float tx, float ty, bool low, int seed) {
+  if ((g_step_frame + seed) % kFusePuffEvery == 0) {
+    Particle *p = NewParticle();
+    if (!p)
+      return false;
+    p->kind = 6;
+    p->low = low;
+    p->life = kFusePuffLife;
+    p->x = tx + (Rand01() - 0.5f), p->y = ty;
+    p->vx = (Rand01() - 0.5f) * 0.2f;
+    p->vy = -0.48f - Rand01() * 0.1f;
+  }
+  for (int i = 0; i < 2; i++) {
+    Particle *p = NewParticle();
+    if (!p)
+      return false;
+    float ang = Rand01() * 6.2832f, sp = 0.3f + Rand01() * 0.4f;
+    p->kind = 7;
+    p->low = low;
+    p->life = 5 + (int)(Rand01() * 5);
+    p->x = tx, p->y = ty;
+    p->vx = cosf(ang) * sp, p->vy = sinf(ang) * sp - 0.1f;
+  }
+  return true;
+}
+
+// Once per game frame: every bomb with a burning fuse (also carried or
+// thrown) sends up a puff every kFusePuffEvery frames and a few sparks.
+// Link's: the fuse bends to the right, its tip is 6 pixels right of and 6
+// up from the bomb's point (Bomb_Draw, sprite pixels measured with ztest).
+// The enemies' (sprite 0x4a with sprite_C 1, SpriteBomb_ExplosionIncoming)
+// are the same 16x16 picture (char 0x6e) drawn from the sprite's point: the
+// tip is 14 right of and 2 down from it. The blasts with no bomb (sprite_C
+// 3, Sprite_SpawnSuperficialBombBlast: Helmasaur's mask...) have no fuse
 static void SpawnFuseSmoke(void) {
   if (submodule_index)
     return;
@@ -1049,28 +1082,42 @@ static void SpawnFuseSmoke(void) {
       continue;  // in deep water the fuse is out
     float tx = (float)(ancilla_x_hi[k] << 8 | ancilla_x_lo[k]) + 6;
     float ty = (float)(ancilla_y_hi[k] << 8 | ancilla_y_lo[k]) - z - 6;
-    bool low = UnderFloor(ancilla_floor[k] != 0);
-    if ((g_step_frame + k) % kFusePuffEvery == 0) {
-      Particle *p = NewParticle();
-      if (!p)
-        return;
-      p->kind = 6;
-      p->low = low;
-      p->life = kFusePuffLife;
-      p->x = tx + (Rand01() - 0.5f), p->y = ty;
-      p->vx = (Rand01() - 0.5f) * 0.2f;
-      p->vy = -0.48f - Rand01() * 0.1f;
-    }
-    for (int i = 0; i < 2; i++) {
-      Particle *p = NewParticle();
-      if (!p)
-        return;
-      float ang = Rand01() * 6.2832f, sp = 0.3f + Rand01() * 0.4f;
-      p->kind = 7;
-      p->low = low;
-      p->life = 5 + (int)(Rand01() * 5);
-      p->x = tx, p->y = ty;
-      p->vx = cosf(ang) * sp, p->vy = sinf(ang) * sp - 0.1f;
+    if (!SpawnFuse(tx, ty, HdFx_UnderFloor(ancilla_floor[k] != 0), k))
+      return;
+  }
+  for (int k = 0; k < 16; k++) {
+    // on the ground, carried or thrown (9, 10); frozen by the Ice Rod
+    // (sprite_unk5, SpriteBomb_Frozen) the fuse is out
+    if (sprite_state[k] < 9 || sprite_type[k] != 0x4a || sprite_C[k] != 1 || sprite_unk5[k])
+      continue;
+    float tx = (float)Sprite_GetX(k) + 14;
+    float ty = (float)(Sprite_GetY(k) - sprite_z[k]) + 2;
+    if (!SpawnFuse(tx, ty, HdFx_UnderFloor(sprite_floor[k] != 0), k + kAncilla_Slots))
+      return;
+  }
+  // The super bomb (follower 13, its 16x16 picture 0x22 in the OAM the game
+  // wrote this frame, Tagalong_Draw), only once set down with its timer
+  // running (follower_dropped, super_bomb_indicator_unk2 3 -> 0): while it
+  // follows Link the fuse is not lit. The tip of
+  // its fuse is 5.5 pixels above the middle of the picture and 5.5 to the
+  // right, to the left when it is drawn mirrored (OAM flag 0x40, as the game
+  // draws it behind Link; measured with ztest). With the GBA
+  // fixes the picture swells and shrinks around its middle (SuperBombScale):
+  // the tip moves with it (checked at 1.21x and 1.35x). Outdoors only: no
+  // lower floor
+  if (follower_indicator == 13 && follower_dropped && !sign8(super_bomb_indicator_unk2) &&
+      g_super_bomb_oam < 128) {
+    const OamEnt *o = (const OamEnt *)&g_ram[0x800] + g_super_bomb_oam;
+    if (o->charnum == 0x22 && o->y != 0xf0) {
+      int x9 = o->x | (bytewise_extended_oam[g_super_bomb_oam] & 1) << 8;
+      if (x9 >= 0x180)
+        x9 -= 512;  // left of the screen
+      int s = SuperBombScale(frame_counter);
+      float f = s ? s / 256.0f : 1.0f;
+      float mx = x9 + 8.0f, my = o->y + 1 + 8.0f;  // middle (OAM y: the line above)
+      float dx = (o->flags & 0x40) ? -5.5f : 5.5f;
+      float tx = BG2HOFS_copy2 + mx + dx * f - 0.5f, ty = BG2VOFS_copy2 + my - 5.5f * f - 0.5f;
+      SpawnFuse(tx, ty, false, 2 * kAncilla_Slots + 16);
     }
   }
 }
@@ -1198,6 +1245,7 @@ static void SpawnEmbers(int cam_x, int cam_y, int ext) {
     if (!p)
       return;
     p->kind = 0;
+    p->low = f->low;  // embers of something of the lower floor: under the floor tiles
     p->dir = f->dir;
     p->life = 45 + (int)(Rand01() * 55);
     if (f->dir == 2) {
@@ -4328,6 +4376,11 @@ void HdFx_GreyBeforeRender(Ppu *ppu) {
   if (!(enhanced_features0 & kFeatures0_DimFlashesGba) || ppu->mode == 7)
     return;
   bool any = false;
+  // the hit enchanted rock (Garnish17_GbaRockFlash, palette 6: upper half)
+  if (g_gba_rock_flash_frame == (frame_counter | 0x100) && g_gba_rock_flash_oam < 128) {
+    ppu->objGrey[g_gba_rock_flash_oam] = 2;
+    any = true;
+  }
   for (int i = 0; i < 128; i++) {
     int o = g_sprite_oam_owner[i];
     if (o >= 16 || g_link_oam_mask[i])
@@ -4401,19 +4454,27 @@ void HdFx_DiveBeforeRender(Ppu *ppu) {
 // segue Link gonfiandosi e sgonfiandosi con il contatore dei fotogrammi,
 // lato = (288 -/+ seno / 4) / 256 (0,875x - 1,375x, periodo 256 fotogrammi);
 // posata, nell'ultimo secondo prima dello scoppio cresce da 1x a 2x
-void HdFx_SuperBombBeforeRender(Ppu *ppu) {
-  memset(ppu->objScale, 0, sizeof(ppu->objScale));
-  if (!(enhanced_features0 & kFeatures0_GbaMinorFixes) || follower_indicator != 13 ||
-      g_super_bomb_oam >= 128 || (ppu->oam[g_super_bomb_oam * 2 + 1] & 0xff) != 0x22)
-    return;
+// The size of the super bomb (256 = 1x) for frame_counter fc, around the
+// middle of its 16x16 picture; 0 when it is not scaled (GBA fixes off)
+static int SuperBombScale(uint8 fc) {
+  if (!(enhanced_features0 & kFeatures0_GbaMinorFixes))
+    return 0;
   int s;
   if (super_bomb_indicator_unk2 <= 1) {
     s = 512 - super_bomb_indicator_unk1 * 256 / 62;
   } else {
-    int v = (int)(256 * sinf((frame_counter & 127) * 3.14159265f / 128)) >> 2;
-    s = frame_counter & 128 ? 288 + v : 288 - v;
+    int v = (int)(256 * sinf((fc & 127) * 3.14159265f / 128)) >> 2;
+    s = fc & 128 ? 288 + v : 288 - v;
   }
-  ppu->objScale[g_super_bomb_oam] = (uint16)IntMax(s, 1);
+  return IntMax(s, 1);
+}
+
+void HdFx_SuperBombBeforeRender(Ppu *ppu) {
+  memset(ppu->objScale, 0, sizeof(ppu->objScale));
+  if (follower_indicator != 13 ||
+      g_super_bomb_oam >= 128 || (ppu->oam[g_super_bomb_oam * 2 + 1] & 0xff) != 0x22)
+    return;
+  ppu->objScale[g_super_bomb_oam] = (uint16)SuperBombScale(frame_counter);
 }
 
 void HdFx_ShadowsAfterRender(Ppu *ppu) {
@@ -4690,4 +4751,55 @@ void HdFx_RewindIO(SaveLoadFunc *func, void *ctx) {
   F(g_drops) F(g_drops_init) F(g_flash) F(g_flash_rise)
   F(g_fog_t) F(g_fog_last_frame) F(g_blur_amount) F(g_white_floor)
 #undef F
+}
+
+// GBA minor fixes: on GBA the light cone of a dark room is a layer in front of
+// the sprites, so no sprite shows in the dark. The SNES darkens only the
+// sprites of palettes 4-7 (color math): the others (the Bumpers, the
+// anti-fairies...) stayed in sight. While Link passes to another room the one
+// left stays dark until it has faded out, also when the new room is lit
+// (dung_want_lights_out_copy, as in DungeonTransition_RunFiltering)
+bool HdFx_DarkCoversSprites(void) {
+  if (!(enhanced_features0 & kFeatures0_GbaMinorFixes) || main_module_index != 7)
+    return false;
+  return dung_want_lights_out || (dung_want_lights_out_copy && submodule_index != 0);
+}
+
+// The fade of the game to and from a dark room leaves out the colors of Link,
+// his sword and his shield (0xD8-0xDF, 0xF0-0xFF): on the SNES Link stays in
+// sight in the black; with the darkness over the sprites a strip of him
+// showed beside a warp door while the camera moved (0xE9 to 0xFC of the
+// Palace of the Four Swords). On GBA the darkness covers him too.
+// His colors take the level that a color at full intensity has at that point
+// of the fade, from the aux palette each time (not step by step), so a fade
+// that does not end where it began (spiral stairs between a lit and a dark
+// room) cannot leave them wrong; HdFx_DarkPaletteFilterCheck puts them back
+// once the fade is over
+static bool g_dark_faded;
+
+static void DarkSetFadedColors(int level) {
+  for (int i = 0xd8; i < 0x100; i++) {
+    if (i == 0xe0)
+      i = 0xf0;
+    uint16 a = aux_palette_buffer[i];
+    main_palette_buffer[i] = ((a & 0x1f) * level / 31) | ((a >> 5 & 0x1f) * level / 31) << 5 |
+                             ((a >> 10 & 0x1f) * level / 31) << 10;
+  }
+  flag_update_cgram_in_nmi++;
+}
+
+void HdFx_DarkPaletteFilterStep(int level) {
+  if (!HdFx_DarkCoversSprites()) {
+    HdFx_DarkPaletteFilterCheck();
+    return;
+  }
+  g_dark_faded = true;
+  DarkSetFadedColors(level);
+}
+
+void HdFx_DarkPaletteFilterCheck(void) {
+  if (g_dark_faded && !HdFx_DarkCoversSprites()) {
+    g_dark_faded = false;
+    DarkSetFadedColors(31);
+  }
 }

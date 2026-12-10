@@ -297,6 +297,7 @@ void ClearExplodingWallFromTileMap_ClearOnePair(uint16 *dst, const uint16 *src);
 void Dungeon_DrawRoomOverlay_Apply(int p);
 void ApplyGrayscaleFixed_Incremental();
 void Dungeon_ApproachFixedColor_variable(uint8 a);
+uint8 Dungeon_LitTorchesColor(int lit);
 void Module_PreDungeon();
 void Module_PreDungeon_setAmbientSfx();
 void LoadOWMusicIfNeeded();

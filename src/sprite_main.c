@@ -18,6 +18,7 @@
 #include "messaging.h"
 #include <time.h>
 #include "hd_gbashop.h"
+#include "assets.h"
 #include "hd_fspalace.h"
 
 #define byte_7FFE01 (*(uint8*)(g_ram+0x1FE01))
@@ -14141,6 +14142,7 @@ void MovableMantle_Draw(int k) {  // 9afcb3
 }
 
 void Mothula_Draw(int k) {  // 9afdb5
+  FsPalace_FlyerOverWalls(k);
   static const DrawMultipleData kMothula_Dmd[24] = {
     {-24, -8, 0x0080, 2},
     { -8, -8, 0x0082, 2},
@@ -23066,10 +23068,16 @@ bool SpikeBlock_CheckStatueCollision(int k) {  // 9ebe19
 }
 
 void Sprite_88_Mothula(int k) {  // 9ebe7e
-  if (enhanced_features0 & kFeatures0_GbaMinorFixes) {
-    // L4 sword and L3 spin slash can now damage Mothula (Correzioni minori GBA)
+  // L4 sword and L3 spin slash can now damage Mothula (Correzioni minori GBA).
+  // Written every frame from the option: turned off, the SNES values come
+  // back from the ROM table (they stayed 1 until the table was reloaded)
+  // (the Mothula of the Palace of the Four Swords: always as on GBA)
+  if ((enhanced_features0 & kFeatures0_GbaMinorFixes) || FsPalace_MothulaRoom()) {
     enemy_damage_data[0x884] = 1;
     enemy_damage_data[0x885] = 1;
+  } else {
+    enemy_damage_data[0x884] = kEnemyDamageData[0x442] >> 4;
+    enemy_damage_data[0x885] = kEnemyDamageData[0x442] & 0xf;
   }
   Mothula_Main(k);
   if (Sprite_ReturnIfInactive(k))
@@ -24605,6 +24613,7 @@ int ReleaseBeeFromBottle(int x_value) {  // 9edccf
 }
 
 void Bee_Main(int k) {  // 9edd45
+  FsPalace_FlyerOverWalls(k);
   Bee_HandleZ(k);
   SpriteDraw_SingleSmall(k);
   Bee_HandleInteractions(k);

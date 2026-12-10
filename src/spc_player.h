@@ -147,3 +147,6 @@ void SpcPlayer_CopyVariablesToRam(SpcPlayer *p);
 int SpcPlayer_SongPosMs(const SpcPlayer *p);
 // Starts song `song` ms milliseconds in, without playing what comes before
 void SpcPlayer_StartSongAt(SpcPlayer *p, uint8 song, int ms);
+// Set with the port values: the sound starting on port 3 plays at twice its
+// volume (zelda_apu_write_loud3, e.g. the hammer's rumble on a bush)
+extern uint8 g_spc_port3_loud;

@@ -55,6 +55,9 @@ extern bool g_view_valid, g_hd_neighbor_tick;
 // che la PPU altrimenti prenderebbe per nascoste (il soldato al bordo d'area
 // restava senza corpo); si azzera a ogni frame con il buffer OAM
 extern uint8 g_oam_real_f0[128];
+// OAM entry of the hit enchanted rock and its frame (frame_counter | 0x100)
+extern uint8 g_gba_rock_flash_oam;
+extern uint16 g_gba_rock_flash_frame;
 
 // Rows the shown view has above the game camera when it is pushed inside the
 // area or room (zelda_rtl.c UpdateEdgeLock, extend_y): pieces there are drawn

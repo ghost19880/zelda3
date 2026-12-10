@@ -835,13 +835,10 @@ void Death_Func15(bool count_as_death) {  // 89f50f
     follower_indicator = 0;
 
   death_var4 = kHealthAfterDeath[link_health_capacity >> 3];
-  // Salva stato cuori e magia: con Link vivo ("Salva ed esci") restano i cuori
-  // e la magia di adesso, compreso quello che si stava ancora riempiendo
-  if ((enhanced_features0 & kFeatures0_SaveHeartsAndMagic) && link_health_current != 0) {
-    link_health_current = IntMin(link_health_current + link_hearts_filler, link_health_capacity);
-    link_magic_power = IntMin(link_magic_power + link_magic_filler, 128);
-    link_hearts_filler = link_magic_filler = 0;
-  } else {
+  // Save hearts and magic: with Link alive the current hearts and magic stay,
+  // and as on the GBA what was still refilling is saved as it is and finishes
+  // refilling (with its animation) once the game starts again
+  if (!((enhanced_features0 & kFeatures0_SaveHeartsAndMagic) && link_health_current != 0)) {
     link_health_current = death_var4;
   }
   uint8 i = BYTE(cur_palace_index_x2);

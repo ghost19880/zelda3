@@ -6239,7 +6239,7 @@ void Dungeon_ExtinguishTorch() {  // 81f4a6
     if (dung_num_lit_torches == 0 ||
         ((enhanced_features0 & kFeatures0_GbaMinorFixes) && hdr_dungeon_dark_with_lantern))
       TS_copy = 1;
-    overworld_fixed_color_plusminus = kLitTorchesColorPlus[dung_num_lit_torches];
+    overworld_fixed_color_plusminus = Dungeon_LitTorchesColor(dung_num_lit_torches);
     submodule_index = 10;
     subsubmodule_index = 0;
   }
@@ -6595,7 +6595,7 @@ void Module_PreDungeon() {  // 82821e
     CGADSUB_copy = dung_hdr_bg2_properties == 7 ? 0x32 :
       dung_hdr_bg2_properties == 4 ? 0x62 : 0x20;
   }
-  overworld_fixed_color_plusminus = kLitTorchesColorPlus[x];
+  overworld_fixed_color_plusminus = Dungeon_LitTorchesColor(x);
   Dungeon_ApproachFixedColor_variable(overworld_fixed_color_plusminus);
   BYTE(palette_filter_countdown) = 0x1f;
   mosaic_target_level = 0;
@@ -6651,6 +6651,21 @@ void LoadOWMusicIfNeeded() {  // 82854c
 }
 
 void Module07_Dungeon() {  // 8287a2
+  // As on GBA the dungeon name is a text message: the frame of a text box
+  // (Module0E_Interface, submodule 2), with the whole game paused
+  if (HdMenu_DungeonNamePause()) {
+    main_module_index = 14, submodule_index = 2;
+    Dungeon_PushBlock_Handler();
+    Sprite_Main();
+    LinkOam_Main();
+    Hud_RefillLogic();
+    main_module_index = 7, submodule_index = 0;
+    BG2HOFS_copy = BG2HOFS_copy2 + bg1_x_offset;
+    BG2VOFS_copy = BG2VOFS_copy2 + bg1_y_offset;
+    BG1HOFS_copy = BG1HOFS_copy2 + bg1_x_offset;
+    BG1VOFS_copy = BG1VOFS_copy2 + bg1_y_offset;
+    return;
+  }
   Dungeon_HandleLayerEffect();
   kDungeonSubmodules[submodule_index]();
 
@@ -7037,9 +7052,18 @@ void Dungeon_InterRoomTrans_State7() {  // 828b2e
   DungeonTransition_RunFiltering();
 }
 
+// Fixed colour of a dark room with lit torches. GBA minor fixes: in room 0x55
+// (the secret passage of the castle) two torches give 7/8 of the full light,
+// as on GBA, instead of 3/4 (see Ppu.coneClampFixed)
+uint8 Dungeon_LitTorchesColor(int lit) {
+  if (lit == 2 && dungeon_room_index == 0x55 && (enhanced_features0 & kFeatures0_GbaMinorFixes))
+    return 2;
+  return kLitTorchesColorPlus[lit];
+}
+
 void DungeonTransition_RunFiltering() {  // 828b67
   if (dung_want_lights_out | dung_want_lights_out_copy) {
-    overworld_fixed_color_plusminus = kLitTorchesColorPlus[dung_want_lights_out ? dung_num_lit_torches : 3];
+    overworld_fixed_color_plusminus = Dungeon_LitTorchesColor(dung_want_lights_out ? dung_num_lit_torches : 3);
     Dungeon_ApproachFixedColor_variable(overworld_fixed_color_plusminus);
     mosaic_target_level = 0;
   }

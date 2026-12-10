@@ -73,12 +73,15 @@ bool HdMenu_ButtonHintsOn(void);
 void HdMenu_ShowDungeonName(void);
 // Name of dungeon d (cur_palace_index_x2 / 2), NULL out of range
 const char *HdMenu_DungeonName(int d);
-// Scritta del dungeon visibile: i nemici restano fermi finche' Link non si muove
+// Scritta del dungeon visibile
 bool HdMenu_FreezeEnemies(void);
+// Dungeon name on the screen (or just removed): the game is paused as for a
+// text message, as on GBA (Module07_Dungeon)
+bool HdMenu_DungeonNamePause(void);
 // The last button pressed was on a pad (not on the keyboard)
 bool HdMenu_LastInputPad(void);
-// Input del fotogramma con la scritta del dungeon: tutto fermo, il primo tasto
-// toglie solo la scritta
+// Input del fotogramma con la scritta del dungeon: as on GBA any button pressed
+// removes it
 int HdMenu_FilterInput(int inputs);
 
 // Da chiamare dopo ogni frame di gioco (con l'audio bloccato)

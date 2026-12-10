@@ -30,6 +30,7 @@ enum { kHdMaxFire = 400 };
 typedef struct HdFire {
   float x, y, strength;
   int8 dir;  // verso delle braci: 0 in alto, -1 a sinistra, 1 a destra (torce sulle pareti laterali), 2 in basso (parete sud)
+  bool low;  // from something of the lower floor (a bomb going off): its embers stay under the floor tiles
 } HdFire;
 extern HdFire g_hd_fire[kHdMaxFire];
 extern int g_hd_num_fire;

@@ -37,6 +37,8 @@ typedef void HandlerFuncK(int k);
 static inline void zelda_snes_dummy_write(uint32 adr, uint8 val) {}
 
 void zelda_apu_write(uint32_t adr, uint8_t val);
+// The sound written to port 3 in this frame plays at twice its volume
+void zelda_apu_write_loud3(uint8_t val);
 uint8_t zelda_read_apui00();
 uint8_t zelda_apu_read(uint32_t adr);
 void zelda_ppu_write(uint32_t adr, uint8_t val);

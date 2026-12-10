@@ -367,6 +367,7 @@ static void Overworld_FourSwordsPalace(bool live) {
     if (live)
       nmi_load_bg_from_vram = 1;
   }
+  FsPalace_DoorwayDrawn();
 }
 
 // Radura sotto il lago a sud del castello (opzione LakeClearing): tolta la fila
@@ -811,6 +812,8 @@ void Module0F_SpotlightClose() {  // 829982
     Dungeon_PrepExitWithSpotlight();
   else
     Spotlight_ConfigureTableAndControl();
+  if (FsPalace_FinaleBlack())
+    INIDISP_copy = 0;
 
   if (!player_is_indoors) {
     if (BYTE(overworld_screen_index) == 0xf)
@@ -4369,8 +4372,36 @@ int Overworld_BoomerangCut(uint16 px, uint16 py) {
   return Overworld_SmashSmallObj(px >> 3, py, pos, overworld_tileattr[pos >> 1], kSmash_Sign) >= 0 ? 0 : -1;
 }
 
+uint8 g_shovel_rupees;
+
+// As the GBA version (0x808d280): four secret dig spots, each giving ten
+// rupees once (bit 2 of the area's event flags, unused by the SNES game)
+static uint8 Shovel_SecretRupees(uint16 pos) {
+  static const struct { uint8 area; uint16 pos; uint8 type; } kSpots[4] = {
+    { 0x32, 0xbb6, 0xda }, { 0x53, 0x80e, 0xda },
+    { 0x2a, 0x81e, 0xd9 }, { 0x0a, 0xc1e, 0xd9 },
+  };
+  if (save_ow_event_info[overworld_screen_index] & 4)
+    return 0;
+  for (int i = 0; i < 4; i++)
+    if (overworld_screen_index == kSpots[i].area && pos == kSpots[i].pos)
+      return kSpots[i].type;
+  return 0;
+}
+
+// As on GBA (0x808cfc4, checked in mGBA): a bush broken by the hammer also
+// plays the rumble of the Turtle Rock opening (GBA sound 0x0c), on its own
+// port next to the bush's breaking sound. Louder than in that scene: it is
+// the bush's sound an octave lower, so at its own volume it sounded weaker
+// than the bush (asked by the user)
+static void Hammer_BushSfx(void) {
+  sound_effect_2 = 2;
+  g_sfx2_loud = true;
+}
+
 uint16 Overworld_ToolAndTileInteraction(uint16 x, uint16 y) {  // 9bbd82
   word_7E04B2 = 0;
+  g_shovel_rupees = 0;
   index_of_interacting_tile = 0;
   // mondo unico: fuori dall'area corrente si tagliano cespugli ed erba
   // (Overworld_OtherAreaCut); niente pala, pioli e cartelli
@@ -4383,8 +4414,11 @@ uint16 Overworld_ToolAndTileInteraction(uint16 x, uint16 y) {  // 9bbd82
     return kMap8DataToTileAttr[GetMap16toMap8Table()[frozen * 4 + ((y & 8) >> 2) + (x & 1)] & 0x1ff];
   uint8 kinds = (link_item_in_hand & 2) ? ((enhanced_features0 & kFeatures0_SwordAndItems) ? kCut_Bush : 0) :
       link_position_mode == 1 ? 0 : kCut_Bush | (!(link_item_in_hand & 0x60) ? kCut_Grass : 0);
-  if (Overworld_OtherAreaCut(x << 3, y, kinds, &other_cut, &other_attr))
+  if (Overworld_OtherAreaCut(x << 3, y, kinds, &other_cut, &other_attr)) {
+    if (other_cut && (link_item_in_hand & 2))
+      Hammer_BushSfx();
     return other_attr;
+  }
   uint16 pos = ((y - overworld_offset_base_y) & overworld_offset_mask_y) * 8 +
     ((x - overworld_offset_base_x) & overworld_offset_mask_x);
   uint16 attr = overworld_tileattr[pos >> 1], yv;
@@ -4400,6 +4434,8 @@ uint16 Overworld_ToolAndTileInteraction(uint16 x, uint16 y) {  // 9bbd82
           return attr;
         if (overworld_screen_index == 0x2a && pos == 0x492)
           word_7E04B2 = pos;
+        else if (enhanced_features0 & kFeatures0_SwordAndItems)
+          g_shovel_rupees = Shovel_SecretRupees(pos);
         yv = 0xdc9;
         goto check_secret;
       }
@@ -4456,10 +4492,14 @@ memoize_getout:
       goto memoize_getout;
     } else { // else_3
       // Martello: cespugli e rocce piccole chiare
-      int smashed = !(enhanced_features0 & kFeatures0_SwordAndItems) ? -1 :
+      // (as on GBA, only the small rock 0x20f, not 0x239)
+      int smashed = !(enhanced_features0 & kFeatures0_SwordAndItems) || attr == 0x239 ? -1 :
           Overworld_SmashSmallObj(x, y, pos, attr, kSmash_Bush | kSmash_DarkBush | kSmash_LightRock);
-      if (smashed >= 0)
+      if (smashed >= 0) {
+        if (attr == 0x36 || attr == 0x72a)
+          Hammer_BushSfx();
         return smashed;
+      }
       Overworld_PickHammerSfx(attr);
       return attr;
     }
