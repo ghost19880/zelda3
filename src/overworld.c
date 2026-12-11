@@ -4256,6 +4256,10 @@ static int Overworld_SmashSmallObj(uint16 x, uint16 y, uint16 pos, uint16 attr, 
   int what = 8;
   while (what >= 0 && kLiftBehavior[what] != behavior)
     what--;
+  // A sign cut by the sword goes as on GBA: its two halves slide apart, then
+  // shatter, with a sound of its own (kind 0x10, Garnish16_ThrownItemDebris)
+  if (behavior == 0x54)
+    what = 0x10;
   Point16U pt = { (x & ~1) * 8, y & ~0xf };
   uint8 rv = Overworld_LiftingSmallObj(attr, pos, repl, pt);
   Sprite_SpawnImmediatelySmashedTerrain(what, pt.x, pt.y);

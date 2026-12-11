@@ -287,7 +287,7 @@ static void Px(Canvas *cv, int x, int y, uint32 color) {
 
 // Il giallo delle cifre al massimo come nella versione GBA (anche per i
 // numeri piccoli di bombe e frecce nei tasti)
-enum { kYellowDigitColor = 0xffde52 };
+#define kYellowDigitColor HdFx_MaxDigitRgb()
 
 // Una casella 8x8 decodificata nei colori (0 = trasparente). With max_yellow
 // the digits at their maximum (0x3490 + digit) get the GBA yellow

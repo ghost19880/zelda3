@@ -359,6 +359,96 @@ static float FlashAt(double t, int freq) {
   return v;
 }
 
+// A sign cut by the sword. Another sound the GBA has of its own (nothing in
+// the SNES game is like it, not even reversed or slowed down), made the same
+// way from the GBA's sound played alone:
+// - a dry crack of wood: noise ringing at a few fixed pitches (strongest
+//   around 2 and 2.35 kHz, then 1.1-1.7 kHz, 750-850 Hz and 375-440 Hz,
+//   weaker up to 4.8 kHz), that swells by 13 dB in 75 ms, stays until 0.1
+//   seconds and dies away by 0.11;
+// - 57 ms of silence, then the thin metallic buzz of the swords (2064 Hz and
+//   its overtones) that comes up in 40 ms and fades evenly to nothing at
+//   0.39 seconds
+#define kSignCutLength 0.39
+// levels: the GBA's, as measured
+#define kSignCrackLevel 0.75f
+#define kSignCrackFloor 0.1f  // the noise between the rings, against them
+#define kSignBuzzLevel 0.071f
+// center (Hz), level against the strongest, sharpness (Q)
+static const float kSignCrack[15][3] = {
+  { 2000, 1.40f, 22 }, { 2344, 0.89f, 12 }, { 1563, 0.56f, 16 }, { 1125, 0.53f, 12 },
+  { 375, 0.50f, 3 }, { 844, 0.49f, 4 }, { 438, 0.46f, 3 }, { 750, 0.45f, 4 },
+  { 1281, 0.45f, 6 }, { 1688, 0.37f, 18 }, { 2781, 0.31f, 22 }, { 3188, 0.29f, 17 },
+  { 4344, 0.25f, 28 }, { 3500, 0.25f, 28 }, { 4813, 0.24f, 26 },
+};
+static volatile int g_sign_requests;  // game thread
+static int g_sign_taken;              // audio thread
+static double g_sign_pos = -1;
+static float g_sign_bp[15][4];        // band-pass states: x1 x2 y1 y2
+static float g_sign_hp, g_sign_lp;    // the floor under the rings: 300 Hz - 9 kHz
+
+void HdChime_SignCut(void) {
+  g_sign_requests++;
+}
+
+static float SignCutAt(double t, int freq) {
+  float v = 0;
+  if (t < 0.11) {
+    float x = Noise(), y = 0;
+    for (int i = 0; i < 15; i++) {
+      // RBJ band-pass, constant peak
+      double w = kTwoPi * kSignCrack[i][0] / freq, alpha = sin(w) / (2 * kSignCrack[i][2]);
+      double a0 = 1 + alpha;
+      float *s = g_sign_bp[i];
+      float r = (float)((alpha * x - alpha * s[1] + 2 * cos(w) * s[2] - (1 - alpha) * s[3]) / a0);
+      s[1] = s[0], s[0] = x, s[3] = s[2], s[2] = r;
+      y += kSignCrack[i][1] * r;
+    }
+    float k9 = 1 - expf(-(float)(kTwoPi * 9000 / freq)), k03 = 1 - expf(-(float)(kTwoPi * 300 / freq));
+    g_sign_lp += k9 * (x - g_sign_lp);
+    g_sign_hp += k03 * (g_sign_lp - g_sign_hp);
+    y += kSignCrackFloor * (g_sign_lp - g_sign_hp);
+    // 13 dB up in 75 ms (even in dB), then full, then out by 0.11
+    float env = t < 0.075 ? powf(10, -0.65f * (1 - (float)(t / 0.075))) : t < 0.1 ? 1.0f :
+                (float)((0.11 - t) / 0.01);
+    v += kSignCrackLevel * env * y;
+  }
+  double u = t - 0.167;
+  if (u >= 0) {
+    // the swords' buzz, with the overtones it has here
+    static const float kPart[8][2] = {
+      { 17, 1.0f }, { 19, 0.08f }, { 34, 0.166f }, { 36, 0.106f },
+      { 51, 0.073f }, { 53, 0.092f }, { 70, 0.176f }, { 104, 0.094f },
+    };
+    float env = u < 0.04 ? 0.2f + 0.8f * (float)(u / 0.04) : (float)((kSignCutLength - t) / (kSignCutLength - 0.207));
+    float b = 0;
+    for (int i = 0; i < 8; i++)
+      b += kPart[i][1] * (float)sin(kTwoPi * 121.4 * kPart[i][0] * u + i * 1.3);
+    v += kSignBuzzLevel * env * b;
+  }
+  return v;
+}
+
+static void MixSign(int16 *buf, int samples, int channels, int freq) {
+  double dt = 1.0 / freq;
+  int req = g_sign_requests;
+  if (req != g_sign_taken) {
+    g_sign_taken = req, g_sign_pos = 0;
+    memset(g_sign_bp, 0, sizeof(g_sign_bp));
+    g_sign_hp = g_sign_lp = 0;
+  }
+  for (int i = 0; i < samples && g_sign_pos >= 0; i++) {
+    int x = (int)(SignCutAt(g_sign_pos, freq) * 32767.0f);
+    g_sign_pos += dt;
+    if (g_sign_pos >= kSignCutLength)
+      g_sign_pos = -1;
+    for (int c = 0; c < channels; c++) {
+      int s = buf[i * channels + c] + x;
+      buf[i * channels + c] = (int16)(s > 32767 ? 32767 : s < -32768 ? -32768 : s);
+    }
+  }
+}
+
 static void MixFinale(int16 *buf, int samples, int channels, int freq) {
   double dt = 1.0 / freq;
   int seq = g_hum_seq;
@@ -457,6 +547,139 @@ static void MixSwords(int16 *buf, int samples, int channels, int freq) {
   }
 }
 
+// The continue / save menu opening and closing. The GBA has a sound for each
+// (the SNES game has none, nor anything like them): two soft voices a sixth
+// apart, close to pure tones (a few faint overtones and undertones), each
+// note sliding up into tune from half a semitone below in 30 ms. Made from
+// scratch following the GBA's notes, times and levels as measured on each
+// sound played alone; the voices are held at the GBA's mixing rate (10560 Hz)
+// like there, which gives them its faint high shimmer.
+// - Opening (0.7 s): E5+B5 twice, then B4+G#5 and G#5+E6, the upper voice of
+//   each pair 1 frame after the lower, and an echo of each pair about 0.26 s
+//   later, 15 dB lower, until the sound stops
+// - Closing (0.28 s): B4+G#5, G#4+E5, G#5+E6, a pair every 4 frames
+typedef struct GbaToneNote {
+  float start;  // seconds from the beginning of the sound
+  float freq;   // Hz, as measured (a little under tune, as there)
+  float level;  // the held level (1 = full scale); the strike is 3 dB above
+  float len;    // seconds until the note is let go
+} GbaToneNote;
+#define kGbaToneRate 10560.0
+#define kGbaToneRelease 0.018  // seconds for a note let go to fall to 1/e
+// The voice: ratio to the note, level. The GBA's wave repeats only every 4
+// cycles, a little different each time: so it also has quarters of the note
+// (3/4 the strongest), 18-27 dB below
+static const double kGbaTonePartials[][2] = {
+  { 1, 1 }, { 0.75, 0.12 }, { 3, 0.09 }, { 0.5, 0.063 }, { 1.25, 0.056 },
+  { 0.25, 0.045 }, { 2, 0.045 }, { 1.5, 0.018 }, { 1.75, 0.018 },
+};
+static const GbaToneNote kSaveOpenNotes[] = {
+  { 0.000f, 654, 0.133f, 0.130f },   // E5
+  { 0.020f, 980, 0.160f, 0.120f },   // B5
+  { 0.137f, 654, 0.140f, 0.085f },   // E5
+  { 0.155f, 980, 0.150f, 0.070f },   // B5
+  { 0.220f, 490, 0.105f, 0.090f },   // B4
+  { 0.235f, 822, 0.141f, 0.077f },   // G#5
+  { 0.312f, 822, 0.158f, 0.170f },   // G#5
+  { 0.320f, 1306, 0.141f, 0.165f },  // E6
+  { 0.258f, 654, 0.016f, 0.130f },   // the echo: E5
+  { 0.278f, 980, 0.018f, 0.120f },   // B5
+  { 0.395f, 654, 0.015f, 0.085f },   // E5
+  { 0.413f, 980, 0.016f, 0.070f },   // B5
+  { 0.475f, 490, 0.018f, 0.085f },   // B4
+  { 0.495f, 822, 0.027f, 0.065f },   // G#5
+  { 0.567f, 822, 0.015f, 0.100f },   // G#5
+  { 0.595f, 1306, 0.017f, 0.075f },  // E6
+};
+static const GbaToneNote kSaveCloseNotes[] = {
+  { 0.000f, 490, 0.100f, 0.075f },   // B4
+  { 0.020f, 822, 0.141f, 0.075f },   // G#5
+  { 0.075f, 411, 0.100f, 0.065f },   // G#4
+  { 0.090f, 654, 0.141f, 0.065f },   // E5
+  { 0.140f, 822, 0.125f, 0.055f },   // G#5
+  { 0.155f, 1306, 0.140f, 0.058f },  // E6
+};
+typedef struct GbaToneSound {
+  const GbaToneNote *notes;
+  int count;
+  float length;  // seconds: the GBA's sound stops there
+  float sag;     // seconds for a held note to fall to 1/e (0 = it stays)
+} GbaToneSound;
+static const GbaToneSound kGbaTones[2] = {
+  { kSaveOpenNotes, COUNT(kSaveOpenNotes), 0.71f, 0.19f },
+  { kSaveCloseNotes, COUNT(kSaveCloseNotes), 0.30f, 0 },
+};
+static volatile int g_tone_requests[2];  // game thread
+static int g_tone_taken[2];              // audio thread
+static double g_tone_pos[2] = { -1, -1 };
+static int g_tone_step[2], g_tone_held[2];   // the step of the GBA's mixing rate and its value
+
+void HdChime_SaveMenuOpen(void) {
+  g_tone_requests[0]++;
+}
+
+void HdChime_SaveMenuClose(void) {
+  g_tone_requests[1]++;
+}
+
+static float GbaToneAt(const GbaToneSound *s, double t) {
+  // held at the GBA's mixing rate
+  t = floor(t * kGbaToneRate) / kGbaToneRate;
+  const double kSlide = 0.03, kBelow = -55.0 / 1200;  // the slide into tune
+  float v = 0;
+  for (int i = 0; i < s->count; i++) {
+    const GbaToneNote *n = &s->notes[i];
+    double u = t - n->start;
+    if (u < 0)
+      continue;
+    double env = u < 0.003 ? u / 0.003 : 1.0;           // no click
+    env *= 1 + 0.41 * exp(-u / 0.012);                   // the strike
+    if (s->sag > 0)
+      env *= exp(-(u < n->len ? u : n->len) / s->sag);  // slowly down while held
+    if (u > n->len)
+      env *= exp(-(u - n->len) / kGbaToneRelease);
+    if (t > s->length - 0.01)
+      env *= (s->length - t) / 0.01;                     // the stop, without a click
+    if (env < 1e-4)
+      continue;
+    // phase of a pitch rising evenly in cents from kBelow to 0 in kSlide
+    double cyc;
+    if (u < kSlide)
+      cyc = kSlide / (-kBelow * 0.6931471805599453) * (exp2(kBelow * (1 - u / kSlide)) - exp2(kBelow));
+    else
+      cyc = kSlide / (-kBelow * 0.6931471805599453) * (1 - exp2(kBelow)) + (u - kSlide);
+    double ph = kTwoPi * n->freq * cyc, w = 0;
+    for (int k = 0; k < COUNT(kGbaTonePartials); k++)
+      w += kGbaTonePartials[k][1] * sin(kGbaTonePartials[k][0] * ph + k * 1.1);
+    v += n->level * (float)(env * w);
+  }
+  return v;
+}
+
+static void MixGbaTones(int16 *buf, int samples, int channels, int freq) {
+  double dt = 1.0 / freq;
+  for (int w = 0; w < 2; w++) {
+    int req = g_tone_requests[w];
+    if (req != g_tone_taken[w])
+      g_tone_taken[w] = req, g_tone_pos[w] = 0, g_tone_step[w] = -1;
+    const GbaToneSound *s = &kGbaTones[w];
+    for (int i = 0; i < samples && g_tone_pos[w] >= 0; i++) {
+      // computed once a step of the GBA's mixing rate, held in between
+      int k = (int)(g_tone_pos[w] * kGbaToneRate);
+      if (k != g_tone_step[w])
+        g_tone_step[w] = k, g_tone_held[w] = (int)floorf(GbaToneAt(s, g_tone_pos[w]) * (32768.0f / 512) + 0.5f) * 512;
+      int x = g_tone_held[w];
+      g_tone_pos[w] += dt;
+      if (g_tone_pos[w] >= s->length)
+        g_tone_pos[w] = -1;
+      for (int c = 0; c < channels; c++) {
+        int v = buf[i * channels + c] + x;
+        buf[i * channels + c] = (int16)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+      }
+    }
+  }
+}
+
 // Adds the sounds playing to the audio buffer (samples frames of channels at
 // freq Hz)
 void HdChime_Mix(int16 *buf, int samples, int channels, int freq) {
@@ -464,6 +687,8 @@ void HdChime_Mix(int16 *buf, int samples, int channels, int freq) {
     return;
   MixSwords(buf, samples, channels, freq);
   MixFinale(buf, samples, channels, freq);
+  MixSign(buf, samples, channels, freq);
+  MixGbaTones(buf, samples, channels, freq);
   double dt = 1.0 / freq;
   for (int w = 0; w < kChime_Count; w++) {
     int req = g_requests[w];

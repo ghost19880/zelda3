@@ -1270,7 +1270,7 @@ static void DrawItemsPage(float x, float y) {
       if (n >= 10) buf[0] = '0' + n / 10, buf[1] = '0' + n % 10, buf[2] = 0;
       else buf[0] = '0' + n, buf[1] = 0;
       bool yellow = (HdMenu_Features0() & kFeatures0_ShowMaxItemsInYellow) && n == max;
-      Digits(buf, sx + kSlot - 2, sy + kSlot - 2, yellow ? 0xffde52 : 0xf8f8f8);
+      Digits(buf, sx + kSlot - 2, sy + kSlot - 2, yellow ? HdFx_MaxDigitRgb() : 0xf8f8f8);
     }
     // buttons the item is on (none with Y alone: the cursor is the Y item)
     if (!FreeCursor())

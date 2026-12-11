@@ -96,6 +96,7 @@ void Link_FlagMaxAccels();
 void Link_SetIceMaxAccel();
 void Link_SetMomentum();
 void Link_ResetSwimmingState();
+void Link_DropIntoDeepWater(void);
 void Link_ResetStateAfterDamagingPit();
 void ResetAllAcceleration();
 void Link_HandleSwimAccels();

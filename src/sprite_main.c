@@ -9947,7 +9947,11 @@ void SpriteDraw_ThrownItem_Gigantic(int k) {  // 86ab76
 }
 
 void ThrowableScenery_ScatterIntoDebris(int k) {  // 86ac41
-  if (!sign8(sprite_C[k]) && sprite_C[k] >= 6) {
+  // a sign cut by the sword (kind 0x10, GBA): one piece of debris, in the
+  // sign's colors
+  if (sprite_C[k] == 0x10)
+    sprite_oam_flags[k] = 0xc;
+  if (!sign8(sprite_C[k]) && sprite_C[k] >= 6 && sprite_C[k] != 0x10) {
     for (int i = 3; i >= 0; i--) {
       SpriteSpawnInfo info;
       int j = Sprite_SpawnDynamically(k, 0xec, &info);
@@ -19208,7 +19212,15 @@ void Sprite_EvilBarrier(int k) {  // 9df06b
   if (Sprite_ReturnIfInactive(k))
     return;
   // GBA: in the Palace of the Four Swords the sword level does not count
-  if (Sprite_CheckDamageFromLink(k) && FsPalace_BarrierZaps(link_sword_type < 2)) {
+  // SwordAndItems: with the cape on or the Cane of Byrna's sparks out the
+  // sword goes through with no shock, as on GBA (0x80f920c)
+  bool shielded = false;
+  if (enhanced_features0 & kFeatures0_SwordAndItems) {
+    shielded = link_cape_mode != 0;
+    for (int i = 4; i >= 0 && !shielded; i--)
+      shielded = ancilla_type[i] == 0x31;
+  }
+  if (!shielded && Sprite_CheckDamageFromLink(k) && FsPalace_BarrierZaps(link_sword_type < 2)) {
     sprite_hit_timer[k] = 0;
     Sprite_AttemptDamageToLinkPlusRecoil(k);
     if (!countdown_for_blink)
@@ -20616,9 +20628,19 @@ void Sprite_A7_Stalfos(int k) {  // 9e906c
     Stalfos_Skellington(k);
     return;
   }
-  if (!sprite_delay_main[k]) {
+  if (sprite_delay_main[k]) {
+    // As on GBA (0x80ecec8): while it has not appeared yet, arrows, bombs
+    // and the other weapons go through it, so it cannot be defeated unseen
+    PrepOamCoordsRet info;
+    if (!Sprite_PrepOamCoordOrDoubleRet(k, &info) && (enhanced_features0 & kFeatures0_GbaMinorFixes))
+      sprite_ignore_projectile[k] = 1;
+    return;
+  }
+  {
     sprite_x_vel[k] = 1;
     sprite_y_vel[k] = 1;
+    if ((enhanced_features0 & kFeatures0_GbaMinorFixes))
+      sprite_ignore_projectile[k] = 0;
     if (Sprite_CheckTileCollision(k)) {
       sprite_state[k] = 0;
       return;

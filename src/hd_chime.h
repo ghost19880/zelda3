@@ -26,5 +26,11 @@ void HdChime_SwordsFlying(void);
 void HdChime_FinaleHum(void);
 void HdChime_FinaleSwords(void);
 void HdChime_FinaleFlash(void);
+// A sign cut by the sword, as on GBA (its own sound there)
+void HdChime_SignCut(void);
+// The continue / save menu opening and closing, as on GBA (sounds of its own
+// there)
+void HdChime_SaveMenuOpen(void);
+void HdChime_SaveMenuClose(void);
 
 #endif  // ZELDA3_HD_CHIME_H_

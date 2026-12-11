@@ -1491,7 +1491,7 @@ static void ZeldaDrawPpuFrameWith(uint8 *pixel_buffer, size_t pitch, uint32 rend
   uint16 cg10 = g_zenv.ppu->cgram[0x10];
   g_zenv.ppu->bg3MaxDigits = (enhanced_features0 & kFeatures0_ShowMaxItemsInYellow) && g_zenv.ppu->mode != 7;
   if (g_zenv.ppu->bg3MaxDigits)
-    g_zenv.ppu->cgram[0x10] = 0x2b7f;
+    g_zenv.ppu->cgram[0x10] = kHdMaxDigitBgr15;
   HdFx_GreyBeforeRender(g_zenv.ppu);
   HdTrans_OldAreaRender(frame_w, height);
   HdWorld_WarpLine(0);
@@ -1639,6 +1639,10 @@ static void ClearOamBuffer() {  // 80841e
 static void ZeldaRunGameLoop() {
   frame_counter++;
   ClearOamBuffer();
+  // gold potion: its effect runs out in every frame of the game loop, menus
+  // and dialogues included, as in BS Zelda (808abd)
+  if (g_gold_potion_timer)
+    g_gold_potion_timer--;
   Module_MainRouting();
   NMI_PrepareSprites();
   nmi_boolean = 0;

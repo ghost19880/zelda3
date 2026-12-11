@@ -25,6 +25,7 @@
 #include "config.h"
 #include "select_file.h"
 #include "hd_stats.h"
+#include "hd_chime.h"
 
 static void WorldMap_AddSprite(int spr, uint8 big, uint8 flags, uint8 ch, uint16 x, uint16 y);
 static bool WorldMap_CalculateOamCoordinates(Point16U *pt);
@@ -165,7 +166,13 @@ static const uint8 kBirdTravel_y_hi[8] = {3, 5, 7, 0xb, 0xb, 0xf, 0xf, 0xf};
 // Punto di volo 9 (kFeatures0_BirdTravel9): posizione sulla mappa come su GBA
 // (0x8170738). Come su GBA c'e' solo dopo aver aperto la Rocca della
 // Tartaruga col Medaglione Terremoto (0x80b3c14)
-static const uint16 kBirdTravel9_x = 0xf07, kBirdTravel9_y = 0x115;
+// The GBA map has its own perspective, so its world point (0xf07, 0x115) lands
+// elsewhere on our mountain. The 9 is drawn where the GBA shows it: on the top
+// edge of the mountain, the edge across its lower part, a little right of the
+// cleft. That spot is above the top of the world, which the map projection
+// doesn't take: a point on the edge, then a shift on the screen
+static const uint16 kBirdTravel9_map_x = 0xe5d, kBirdTravel9_map_y = 0x41;
+enum { kBirdTravel9_map_dx = 3, kBirdTravel9_map_dy = -4 };
 static bool BirdTravel9_Open() {
   return (enhanced_features0 & kFeatures0_BirdTravel9) && (save_ow_event_info[0x47] & 0x20);
 }
@@ -384,6 +391,8 @@ void Module0E_0B_SaveMenu() {  // 80f9fa
   if (!submodule_index) {
     subsubmodule_index = 0;
     nmi_load_bg_from_vram = 1;
+    if (enhanced_features0 & kFeatures0_GbaMinorFixes)
+      HdChime_SaveMenuClose();  // the box gone, whatever the choice: as on GBA
     if (choice_in_multiselect_box) {
       sound_effect_ambient = 15;
       main_module_index = 23;
@@ -1055,10 +1064,11 @@ void FluteMenu_HandleSelection() {  // 8ab78b
   }
   // Il 9 non c'e' tra le cifre della mappa: e' il 6 capovolto
   if (BirdTravel9_Open()) {
-    link_x_coord_spexit = kBirdTravel9_x;
-    link_y_coord_spexit = kBirdTravel9_y;
+    link_x_coord_spexit = kBirdTravel9_map_x;
+    link_y_coord_spexit = kBirdTravel9_map_y;
     if (WorldMap_CalculateOamCoordinates(&pt))
-      WorldMap_AddSprite(8, 0, ((birdtravel_var1[0] == 8) ? sel_flags : 0x32) | 0xc0, kBirdTravel_tab1[5], pt.x, pt.y);
+      WorldMap_AddSprite(8, 0, ((birdtravel_var1[0] == 8) ? sel_flags : 0x32) | 0xc0, kBirdTravel_tab1[5],
+                         pt.x + kBirdTravel9_map_dx, pt.y + kBirdTravel9_map_dy);
   }
   link_x_coord_spexit = xbak;
   link_y_coord_spexit = ybak;
@@ -3736,14 +3746,49 @@ void RenderText_Draw_Choose2HiOr3() {  // 8ece83
   }
 }
 
+// GbaMinorFixes: in the continue / save and quit menu B, the sword, cancels
+// as on the GBA: back to the game whatever the choice. A, X, Y and Start
+// still take the choice
+static void SaveMenu_SwordCancels(void) {
+  if (!(enhanced_features0 & kFeatures0_GbaMinorFixes) || main_module_index != 14 ||
+      submodule_index != 11 || !(filtered_joypad_H & kJoypadH_B))
+    return;
+  choice_in_multiselect_box = 0;
+  Joypad_IgnoreUntilReleased(0, kJoypadH_B);
+}
+
+// GbaMinorFixes in the continue / save and quit menu
+static bool SaveMenu_AsGba(void) {
+  return (enhanced_features0 & kFeatures0_GbaMinorFixes) && main_module_index == 14 &&
+         submodule_index == 11;
+}
+
+// The keys that take the choice in a menu of choices. GbaMinorFixes: in the
+// continue / save and quit menu also Select, the key that opens it, as Start
+// there on the GBA (on "Continue" it so closes the menu)
+static uint8 ChoiceKeys(void) {
+  return SaveMenu_AsGba() ? 0xd0 | kJoypadH_Select : 0xd0;
+}
+
+// The choice taken in a menu of choices. GbaMinorFixes: in the continue / save
+// and quit menu the GBA has no confirming sound, only its closing one when the
+// box is gone (Module0E_0B_SaveMenu)
+static void ChoiceTaken(void) {
+  SaveMenu_SwordCancels();
+  if (!SaveMenu_AsGba())
+    sound_effect_1 = 43;
+  else if (filtered_joypad_H & kJoypadH_Select)
+    Joypad_IgnoreUntilReleased(0, kJoypadH_Select);  // held, it would open the menu again
+  text_render_state = 4;
+}
+
 void RenderText_Draw_Choose3() {  // 8ecef7
   uint8 y;
   if (text_wait_countdown2 != 0) {
-    if (--text_wait_countdown2 == 1)
-      sound_effect_2 = 36;
-  } else if ((y = filtered_joypad_L & 0xc0 | filtered_joypad_H) & 0xd0) {
-    sound_effect_1 = 43;
-    text_render_state = 4;
+    if (--text_wait_countdown2 == 1 && !SaveMenu_AsGba())
+      sound_effect_2 = 36;  // GbaMinorFixes: the GBA's opening sound instead
+  } else if ((y = filtered_joypad_L & 0xc0 | filtered_joypad_H) & ChoiceKeys()) {
+    ChoiceTaken();
   } else if (y & 12) {
     int choice = choice_in_multiselect_box;
     if (y & 8)
@@ -3762,11 +3807,10 @@ void RenderText_Draw_Choose3() {  // 8ecef7
 void RenderText_Draw_Choose1Or2() {  // 8ecf72
   uint8 y;
   if (text_wait_countdown2 != 0) {
-    if (--text_wait_countdown2 == 1)
-      sound_effect_2 = 36;
-  } else if ((y = filtered_joypad_L & 0xc0 | filtered_joypad_H) & 0xd0) {
-    sound_effect_1 = 43;
-    text_render_state = 4;
+    if (--text_wait_countdown2 == 1 && !SaveMenu_AsGba())
+      sound_effect_2 = 36;  // GbaMinorFixes: the GBA's opening sound instead
+  } else if ((y = filtered_joypad_L & 0xc0 | filtered_joypad_H) & ChoiceKeys()) {
+    ChoiceTaken();
   } else if (y & 12) {
     int t = y & 8 ? 0 : 1;
     if (choice_in_multiselect_box == t)
@@ -4000,4 +4044,6 @@ void DisplaySelectMenu() {
   submodule_index = 11;
   saved_module_for_menu = main_module_index;
   main_module_index = 14;
+  if (enhanced_features0 & kFeatures0_GbaMinorFixes)
+    HdChime_SaveMenuOpen();  // as on GBA
 }

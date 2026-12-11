@@ -47,6 +47,13 @@ static inline uint32 HdFx_Bgr15ToRgb(uint16 c) {
   return (r << 3 | r >> 2) << 16 | (g << 3 | g >> 2) << 8 | (b << 3 | b >> 2);
 }
 
+// Single rule for the yellow of the counters at their maximum
+// (ShowMaxItemsInYellow): the GBA draws them with BG palette 8, whose fill
+// colour is 0x2b7f (the outline stays black). The classic HUD puts it in
+// colour 2 of BG3 palette 5, the modern HUD and the item menu use its RGB
+enum { kHdMaxDigitBgr15 = 0x2b7f };
+#define HdFx_MaxDigitRgb() HdFx_Bgr15ToRgb(kHdMaxDigitBgr15)
+
 // Luminosita' bri (0-15) come INIDISP: ogni canale * bri / 15
 static inline uint32 HdFx_DimRgb(uint32 c, int bri) {
   uint32 r = (c >> 16 & 255) * bri / 15, g = (c >> 8 & 255) * bri / 15, b = (c & 255) * bri / 15;

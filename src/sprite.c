@@ -26,6 +26,7 @@
 #include "hd_cheats.h"
 #include "hd_fx.h"
 #include "hd_achieve.h"
+#include "hd_chime.h"
 static const uint16 kOamGetBufferPos_Tab0[6] = {0x171, 0x201, 0x31, 0xc1, 0x141, 0x1d1};
 static const uint16 kOamGetBufferPos_Tab1[48] = {
    0x30,  0x50,  0x80,  0xb0,  0xe0, 0x110, 0x140, 0x170, 0x1d0, 0x1d4, 0x1dc, 0x1e0, 0x1e4, 0x1ec, 0x1f0, 0x1f8,
@@ -1117,7 +1118,9 @@ int Sprite_SpawnThrowableTerrain_silently(uint8 what, uint16 x, uint16 y) {  // 
   if (what >= 6)
     sprite_flags2[k] = 0xa6;
   // oob read, this array has only 6 elements.
-  uint8 flags = kThrowableScenery_Flags[what];
+  // (0x10, a sign cut by the sword: the sign's colors, as the GBA gives it
+  // in ThrowableScenery_ScatterIntoDebris)
+  uint8 flags = what == 0x10 ? 0xc : kThrowableScenery_Flags[what];
   if (what == 2) {
     if (player_is_indoors)
       sprite_oam_flags[k] = 0x80, flags = 0x50;  // wtf
@@ -1946,7 +1949,10 @@ void ThrowableScenery_TransmuteToDebris(int k) {  // 86e239
     sprite_C[k] = 1;
   a = player_is_indoors ? 0 : sprite_C[k];
   sound_effect_1 = 0;
-  SpriteSfx_QueueSfx2WithPan(k, kSprite_Func21_Sfx[a]);
+  if (a == 0x10)
+    HdChime_SignCut();  // the GBA's own sound (0x18): no SNES effect is like it
+  else
+    SpriteSfx_QueueSfx2WithPan(k, kSprite_Func21_Sfx[a]);
   Sprite_ScheduleForBreakage(k);
 }
 
@@ -3470,6 +3476,14 @@ void Sprite_CorrectOamEntries(int k, int n, uint8 islarge) {  // 86febc
     uint16 y = spr_y + (int8)(oam->y - scrolly);
     uint8 ext = sign8(islarge) ? (*extp & 2) : islarge;
     *extp = ext + ((uint16)(x - BG2HOFS_copy2) >= 0x100);
+    // A piece the drawing already hid (0xf0) stays hidden. For an enemy in
+    // the upper half of the screen (row below 0x70) 0xf0 is more than 128
+    // rows below it and the 8 bit offset turns it into 16 rows above the game
+    // camera: with the view pushed up (extend_y) the soldier's sword showed in
+    // the top rows of the screen while he died. A true piece that high above
+    // its enemy does not exist (offsets stay within +-64 rows)
+    if (oam->y == 0xf0 && (uint8)(oam->y - scrolly + 0x40) >= 0x80)
+      continue;
     // Continuous world: as SetOamHelper0, a piece out of the game camera is
     // kept (its true row is found at drawing time): the death poof of a
     // soldier killed above the game camera, in the rows of the view beyond
@@ -4580,29 +4594,39 @@ uint8 g_recolor_oam_pal[128];
 uint16 g_recolor_oam_frame[128];
 
 void Garnish16_ThrownItemDebris(int k) {  // 89f0cb
-  static const int16 kScatterDebris_Draw_X[64] = {
+  static const int16 kScatterDebris_Draw_X[96] = {
      0,  8,  0,  8, -2,  9, -1,  9, -4,  9, -1, 10, -6,  9, -1, 12,
     -7,  9, -2, 13, -9,  9, -3, 14, -4, -4,  9, 15, -3, -3, -3,  9,
     -4,  4,  6, 10, -1,  4,  6,  7,  0,  2,  4,  7,  1,  1,  5,  7,
      0, -2,  8,  9, -1, -6,  9, 10, -2, -7, 12, 11, -3, -9,  4,  6,
+    // a sign cut by the sword (GBA): the top half slides left, the bottom
+    // half right, then they shatter
+     0,  8,  0,  8, -2,  6,  1,  9, -4,  4,  2, 10, -6,  2,  4, 12,
+    -7,  1,  5, 13, -9, -1,  6, 14, -11, -2, 5, 15, -13, -3, 5, 16,
   };
-  static const int8 kScatterDebris_Draw_Y[64] = {
+  static const int8 kScatterDebris_Draw_Y[96] = {
       0,  0,  8,  8,   0, -1, 10, 10,   0, -3, 11,  7,   1, -4, 12,  8,
       1, -4, 13,  9,   2, -4, 16, 10,  14, 14, -4, 11,  16, 16, 16, -1,
       2, -5,  5,  1,   3, -7,  8,  2,   4, -8,  4, 10,  -9,  4,  4, 12,
     -10,  4,  8, 14, -12,  4,  8, 15, -15,  3,  8, 17, -17,  1, 18, 15,
+      0,  0,  8,  8,   0,  0,  8,  8,   0,  0,  8,  8,   1,  1,  9,  9,
+      1,  1,  9,  9,   2,  2, 10, 10,   3,  2, 10, 11,   3,  1, 11, 12,
   };
-  static const int8 kScatterDebris_Draw_Char[64] = {
+  static const int8 kScatterDebris_Draw_Char[96] = {
     0x58, 0x58, 0x58, 0x58, 0x58, 0x58, 0x58, 0x58, 0x58, 0x58, 0x58, 0x58, 0x58, 0x58, 0x58, 0x58,
     0x48, 0x58, 0x58, 0x58, 0x48, 0x58, 0x58, 0x48, 0x48, 0x48, 0x58, 0x48, 0x48, 0x48, 0x48, 0x48,
     0x59, 0x59, 0x59, 0x59, 0x59, 0x59, 0x59, 0x59, 0x59, 0x59, 0x59, 0x59, 0x59, 0x59, 0x59, 0x59,
     0x59, 0x59, 0x59, 0x59, 0x59, 0x59, 0x59, 0x59, 0x59, 0x59, 0x59, 0x59, 0x59, 0x59, 0x59, 0x59,
+    0x42, 0x43, 0x52, 0x53, 0x42, 0x43, 0x52, 0x53, 0x42, 0x43, 0x52, 0x53, 0x42, 0x43, 0x52, 0x53,
+    0x42, 0x43, 0x52, 0x53, 0x42, 0x43, 0x52, 0x53, 0x48, 0x48, 0x58, 0x48, 0x48, 0x48, 0x48, 0x48,
   };
-  static const uint8 kScatterDebris_Draw_Flags[64] = {
+  static const uint8 kScatterDebris_Draw_Flags[96] = {
     0x80,    0, 0x80, 0x40, 0x80, 0x40, 0x80,    0,    0, 0xc0,    0, 0x80, 0x80, 0x40, 0x80,    0,
     0x80, 0xc0,    0, 0x80,    0,    0, 0x80,    0, 0x80, 0x80, 0x80, 0x80,    0,    0,    0,    0,
     0x40, 0x40, 0x40,    0, 0x40, 0x40, 0x40,    0, 0x40, 0x40,    0,    0, 0x80,    0, 0x40, 0x40,
     0x40,    0, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40,    0,    0, 0x40,    0,    0,    0,
+       0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+       0,    0,    0,    0,    0,    0,    0,    0, 0x80, 0x80, 0x80, 0x80,    0,    0,    0,    0,
   };
   Point16U pt;
   if (Garnish_ReturnIfPrepFails(k, &pt))
@@ -4619,6 +4643,8 @@ void Garnish16_ThrownItemDebris(int k) {  // 89f0cb
   uint8 base = ((garnish_countdown[k] >> 2) ^ 7) << 2;
   if (tmp_counter == 4 || tmp_counter == 2 && !player_is_indoors)
     base += 0x20;
+  else if (tmp_counter == 0x10)  // a sign cut by the sword (GBA)
+    base += 0x40;
   for (int i = 3; i >= 0; i--, oam++) {
     int j = i + base;
     SetOamHelper1(oam, pt.x + kScatterDebris_Draw_X[j], pt.y + kScatterDebris_Draw_Y[j],

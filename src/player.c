@@ -163,6 +163,13 @@ static void Link_CheckMeltedIce(void) {
   }
   if (!was || attr != 0x08)
     return;
+  Link_DropIntoDeepWater();
+}
+
+// Link lands in deep water from above, as jumping in: the splash makes him
+// swim, or with no flippers takes him back to land (CheckAbilityToSwim).
+// Melted ice, and the bird putting him down over deep water (Ancilla27_Duck)
+void Link_DropIntoDeepWater(void) {
   Link_ResetSwordAndItemUsage();
   Link_CancelDash();
   link_is_in_deep_water = 1;
@@ -201,8 +208,6 @@ void Link_Main() {  // 878000
   link_x_coord_prev = link_x_coord;
   link_y_coord_prev = link_y_coord;
   flag_unk1 = 0;
-  if (g_gold_potion_timer)
-    g_gold_potion_timer--;
   if (!flag_is_link_immobilized) {
     Link_CheckMeltedIce();
     Link_ControlHandler();
@@ -2134,7 +2139,34 @@ void Link_HandleSwordCooldown() {  // 879ac2
 
 }
 
+// As on GBA (0x80a24c0 called with 1 from the item button): a new press of
+// the item button in front of a sign or a chest reads it or opens it instead
+// of using the item. The GBA bunny gets through here too, so it can open
+// chests and read signs, which the SNES bunny cannot do (it has no A action)
+static bool Link_ItemButtonReadsOrOpens() {
+  static const uint8 kAbilityBitmasks[] = { 0xE0, 0x40, 4, 0xE0, 0xE0, 0xE0, 0xE0, 0xE0 };
+  if (!(enhanced_features0 & kFeatures0_GbaMinorFixes))
+    return false;
+  if (link_item_in_hand || (link_position_mode & 0x1f) || byte_7E0379)
+    return false;
+  if (button_b_frames < 9 && (button_mask_b_y & 0x80))
+    return false;
+  if (link_state_bits | link_grabbing_wall)
+    return false;
+  if (bitfield_for_a_button & 0x80 || link_incapacitated_timer || !(filtered_joypad_H & kJoypadH_Y))
+    return false;
+  uint8 action = Link_HandleLiftables();
+  if ((action != 4 && action != 5) || !(kAbilityBitmasks[action] & link_ability_flags))
+    return false;
+  bitfield_for_a_button |= 0x80;
+  tile_action_index = action;
+  Link_APress_PerformBasic(action * 2);
+  return true;
+}
+
 void Link_HandleYItem() {  // 879b0e
+  if (Link_ItemButtonReadsOrOpens())
+    return;
   if (button_b_frames && button_b_frames < 9)
     return;
 
@@ -3164,7 +3196,9 @@ fail:
     link_bottle_info[btidx] = 2;
     Hud_Rebuild();
   } else if (b == 7 || b == 8) {  // bad/good bee
-    if (!ReleaseBeeFromBottle(btidx))
+    // The slot number comes back, -1 for none (as on GBA): slot 0 kept the
+    // bottle full, no slot emptied it with no bee
+    if (ReleaseBeeFromBottle(btidx) < 0)
       goto fail;
     link_bottle_info[btidx] = 2;
     Hud_Rebuild();
@@ -3418,7 +3452,10 @@ void LinkItem_Flute() {  // 87a3db
       return;
   } while (--i >= 0);
   if (link_item_flute == 2) {
-    if (overworld_screen_index == 0x18 && link_y_coord >= 0x760 && link_y_coord < 0x7e0 && link_x_coord >= 0x1cf && link_x_coord < 0x230) {
+    // SwordAndItems: the weathervane's area ends further north, as on GBA
+    // (0x80a35fe: y up to 0x7b8)
+    uint16 y_end = (enhanced_features0 & kFeatures0_SwordAndItems) ? 0x7b9 : 0x7e0;
+    if (overworld_screen_index == 0x18 && link_y_coord >= 0x760 && link_y_coord < y_end && link_x_coord >= 0x1cf && link_x_coord < 0x230) {
       submodule_index = 45;
       AncillaAdd_ExplodingWeatherVane(55, 0);
     }
@@ -4119,7 +4156,7 @@ void LinkItem_Cape() {  // 87adc1
     if (!--cape_decrement_counter) {
       cape_decrement_counter = kCapeDepletionTimers[link_magic_consumption];
       // Avoid magic underflow if an anti-fairy consumes magic.
-      if (link_magic_power == 0 && (enhanced_features0 & kFeatures0_MiscBugFixes) ||
+      if (link_magic_power == 0 && (enhanced_features0 & (kFeatures0_MiscBugFixes | kFeatures0_SwordAndItems)) ||
           !--link_magic_power) {
         Link_ForceUnequipCape();
         return;
@@ -4171,6 +4208,12 @@ void Player_CheckHandleCapeStuff() {  // 87ae8f
       if (--cape_decrement_counter)
         return;
       cape_decrement_counter = kCapeDepletionTimers[link_magic_consumption];
+      // SwordAndItems: with no magic left the cape comes off, as on GBA
+      // (0x80a4542); the game kept it on
+      if (!link_magic_power && (enhanced_features0 & kFeatures0_SwordAndItems)) {
+        Link_ForceUnequipCape();
+        return;
+      }
       if (!link_magic_power || --link_magic_power)
         return;
     }
