@@ -4189,10 +4189,13 @@ is_149_or_169:
     }
   }
 after:;
-  // The doorway of the Palace of the Four Swords is not in the table of door
-  // tiles (not on GBA either): its entrance comes from area and position
+  // The doorway of the Palace of the Four Swords is not in the table of
+  // entrance positions (not on GBA either): its entrance comes from area and
+  // position. Its tiles still go through the table of door tiles, as every
+  // door: x is the tile right of pos only when Link faces up, so from the
+  // north (walking through walls) he passes over it without going in
   int ent = FsPalace_Entrance(pos);
-  if (ent < 0 && !LookupInOwEntranceTab(map8p[x + 2] & 0x1ff, map8p[x + 3] & 0x1ff)) {
+  if (!LookupInOwEntranceTab(map8p[x + 2] & 0x1ff, map8p[x + 3] & 0x1ff)) {
     big_key_door_message_triggered = 0;
     return;
   }
