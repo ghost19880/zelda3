@@ -33,6 +33,7 @@
 #include "hd_chime.h"
 #include "nmi.h"
 #include "hd_fspalace.h"
+#include "messaging.h"
 
 void ZeldaApuLock();
 void ZeldaApuUnlock();
@@ -3084,8 +3085,9 @@ static const DungeonEntry kDungeons[14] = {
 static const DungeonEntry kFsPalaceName = { "Palazzo Quadrispada", 0, true };
 
 // Name of dungeon d (cur_palace_index_x2 / 2) in the language of the menus
+// (14: the Palace of the Four Sword, as DungeonMap_Index gives it)
 const char *HdMenu_DungeonName(int d) {
-  return d >= 0 && d < 14 ? Tr(kDungeons[d].name) : NULL;
+  return d >= 0 && d < 14 ? Tr(kDungeons[d].name) : d == 14 ? Tr(kFsPalaceName.name) : NULL;
 }
 
 // Nome del labirinto mostrato sulla mappa del dungeon, in alto al centro
@@ -3096,10 +3098,9 @@ static void DrawDungeonMapStatus(Canvas *cv) {
   if (main_module_index != 14 || submodule_index != 3 || overworld_map_state < 2 || overworld_map_state > 5 ||
       HdInv_MapScreen())
     return;
-  int dung = cur_palace_index_x2 >> 1;
-  if (dung < 0 || dung >= 14)
+  const char *name = HdMenu_DungeonName(DungeonMap_Index());
+  if (!name)
     return;
-  const char *name = Tr(kDungeons[dung].name);
   int w = TextWidth(name);
   int x = (cv->width - w) / 2;
   // same card as the button hints (DrawHints), in the 16 rows above the

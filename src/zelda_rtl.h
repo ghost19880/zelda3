@@ -64,6 +64,7 @@ void PatchCommand(char cmd);
 void Rewind_Record(void);
 bool Rewind_Step(void);
 void Rewind_End(void);
+void SnesLag_LoadOverworldSongsLater(void);
 extern bool g_rewind_frame;  // a frame played again by the rewind (Rewind_Step)
 
 // Things for state management

@@ -2499,10 +2499,12 @@ void Rewind_End(void) {
 // runs nothing and keeps the picture, while the music goes on. The loads also
 // make up for the music running at 534 samples a frame here and 533.1 on the
 // SNES (32040 Hz at 60.0988 fps): the scenes begin with the same note.
-enum { kSnesLag_Room = 0x40, kSnesLag_Ending = 0x80 };
+enum { kSnesLag_SongBank = 0x20, kSnesLag_Room = 0x40, kSnesLag_Ending = 0x80 };
 static const uint8 kSnesLag_Load[17] = {
   59, 46, 58, 54, 58, 59, 54, 57, 57, 60, 47, 45, 58, 58, 58, 52, 38,
 };
+
+enum { kSnesLag_SongBankFrames = 45 };
 
 static uint8 SnesLag_Key(void) {
   if (main_module_index == 25 && subsubmodule_index >= 9 && subsubmodule_index <= 14)
@@ -2512,8 +2514,27 @@ static uint8 SnesLag_Key(void) {
   return 0;
 }
 
+// Save and quit: on the SNES the CPU takes about 0.8 s, the screen black, to
+// unpack the graphics of the title screen before it loads the overworld songs
+// (measured with Snes9x: the sound chip gets the load when the music fade-out
+// has run 43 of its 128 ticks). Meanwhile the sound chip plays the save jingle
+// to its end. Here the unpacking takes no time, and the load, which silences
+// every voice as on the SNES, cut the jingle short: it waits those lag frames.
+void SnesLag_LoadOverworldSongsLater(void) {
+  g_snes_lag_key = kSnesLag_SongBank;
+  g_snes_lag_hold = kSnesLag_SongBankFrames;
+}
+
 // true: this frame is one of the SNES lag frames
 static bool SnesLag_Hold(void) {
+  if (g_snes_lag_key == kSnesLag_SongBank) {
+    if (g_snes_lag_hold) {
+      g_snes_lag_hold--;
+      return true;
+    }
+    g_snes_lag_key = 0;
+    LoadOverworldSongs();
+  }
   uint8 key = SnesLag_Key();
   if (key != g_snes_lag_key) {
     g_snes_lag_key = key;

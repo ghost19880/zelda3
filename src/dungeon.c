@@ -6764,7 +6764,7 @@ void Module07_00_PlayerControl() {  // 8288de
       main_module_index = 14;
       return;
     } else if (DidPressButtonForMap()) {  // x
-      if ((uint8)cur_palace_index_x2 != 0xff && (uint8)dungeon_room_index) {
+      if (DungeonMap_Available()) {
         overworld_map_state = 0;
         // modern dungeon map as a page of the modern item menu: the menu opens on it
         submodule_index = HdInv_OpenMapPage() ? 1 : 3;

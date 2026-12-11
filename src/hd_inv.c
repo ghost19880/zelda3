@@ -91,7 +91,7 @@ bool HdInv_OnMapPage(void) {
 
 // A dungeon map can be opened here (as Module07_00_PlayerControl)
 static bool MapAvailable(void) {
-  return (uint8)cur_palace_index_x2 != 0xff && (uint8)dungeon_room_index != 0;
+  return DungeonMap_Available();
 }
 
 // Modern dungeon map as the third page of the modern item menu: with X for
@@ -224,6 +224,27 @@ static bool InDungeon(void) {
   return cur_palace_index_x2 != 0xff;
 }
 
+// Map (0), compass (1) and big key (2) are found in dungeon d: in all but
+// Hyrule Castle (map and the big key of the guard of the cell, no compass),
+// Agahnim's Tower and the Palace of the Four Sword (none of them), as the
+// chests and the sprites of the game have them. Their slots, on the Quest
+// page and on the modern map, only for those
+static bool DungeonHasItem(int d, int i) {
+  if (d == 0 || d == 1)
+    return i != 1;
+  return d != 4 && d != 14;
+}
+
+static bool QuestDungeonItem(int what) {
+  return what >= kHudQuest_Map && what <= kHudQuest_BigKey;
+}
+
+// Some dungeon item to have here (the header of their row)
+static bool DungeonHasItems(void) {
+  int d = DungeonMap_Index();
+  return DungeonHasItem(d, 0) || DungeonHasItem(d, 1) || DungeonHasItem(d, 2);
+}
+
 // Pendants and crystals (header and places) appear once the game has told
 // of them, by the map icons step: 3 when Sahasrahla marks the map after
 // speaking of the pendants, 6 on arriving in the Dark World (his telepathic
@@ -249,6 +270,9 @@ static bool QuestVisible(int i) {
   // with the modern dungeon map the dungeon items are only on the map; in
   // the Palace of the Four Swords their row shows its swords
   if (kQuest[i].dungeon && FsPalace_MenuSwords())
+    return false;
+  if (kQuest[i].dungeon && QuestDungeonItem(kQuest[i].what) &&
+      !DungeonHasItem(DungeonMap_Index(), kQuest[i].what - kHudQuest_Map))
     return false;
   return !kQuest[i].dungeon || (InDungeon() && !g_config.modern_map);
 }
@@ -1315,7 +1339,7 @@ static void DrawQuestPage(float x, float y) {
   const char *lp = it ? "AMULETI" : es ? "COLGANTES" : fr ? "PENDENTIFS" : de ? "AMULETTE" : "PENDANTS";
   const char *lc = it ? "CRISTALLI" : es ? "CRISTALES" : fr ? "CRISTAUX" : de ? "KRISTALLE" : "CRYSTALS";
   SmallText(le, lcx - SmallW(le) / 2.0f, y, kColInkSoft);
-  if (InDungeon() && !g_config.modern_map && !FsPalace_MenuSwords())
+  if (InDungeon() && !g_config.modern_map && !FsPalace_MenuSwords() && DungeonHasItems())
     SmallText(ld, lcx - SmallW(ld) / 2.0f, y + kQDungeonHead, kColInkSoft);
   // Palace of the Four Swords: as in the classic menu, the four swords of its
   // bosses under the name of the sword, in round places in the row of the
@@ -1398,8 +1422,8 @@ static uint32 g_dicon[3][256];    // map, compass, big key
 static bool g_dicon_have[3];
 
 static void MapChrLoad(void) {
-  int dung = cur_palace_index_x2 >> 1;
-  if (g_map_chr_dung == dung || dung < 0 || dung >= 14)
+  int dung = DungeonMap_Index();
+  if (g_map_chr_dung == dung || dung < 0 || dung > 14)
     return;
   LoadDungeonMapChr(dung, g_map_chr);
   g_map_chr_dung = dung;
@@ -1561,7 +1585,8 @@ static void UpperName(const char *s, char *out, int size) {
 }
 
 // Size of the dungeon names: the size of the item names, smaller when the
-// longest dungeon name of the language does not fit in it
+// longest dungeon name of the language does not fit in it (or the name of
+// the Palace of the Four Sword, inside it)
 static int MapNameFontPixel(void) {
   int fp = NameFontPixel(), longest = 1;
   char buf[48];
@@ -1569,6 +1594,8 @@ static int MapNameFontPixel(void) {
     UpperName(HdMenu_DungeonName(d), buf, sizeof(buf));
     longest = IntMax(longest, TextW(buf));
   }
+  UpperName(HdMenu_DungeonName(DungeonMap_Index()), buf, sizeof(buf));
+  longest = IntMax(longest, TextW(buf));
   fp = IntMin(fp, (kGridW - 12) * g_d.s / longest);
   return IntMax(fp, 1);
 }
@@ -1637,9 +1664,13 @@ static void DrawMapPage(float x, float y) {
   }
   if (boss && boss_floor == g_map_floor && blink_on)
     DrawSkull(ox + bx + 4, oy + by + 4);
-  // the dungeon items, where the Quest page has them
+  // the dungeon items, where the Quest page has them: a slot only for those
+  // the dungeon has (DungeonHasItem), the item in it once Link has it
+  int dung = DungeonMap_Index();
   for (int i = 0; i < 3; i++) {
     float sx = x + i * (kSlot + kGap), sy = y + kQDungeonHead + kHeadH;
+    if (!DungeonHasItem(dung, i))
+      continue;
     Slot(sx, sy, kSlot, kSlot);
     if (g_dicon_have[i])
       DrawIconImg(g_dicon[i], sx + kSlot / 2.0f, sy + kSlot / 2.0f);
@@ -1647,7 +1678,7 @@ static void DrawMapPage(float x, float y) {
   if (g_arrow)
     return;
   char name[48];
-  UpperName(HdMenu_DungeonName(cur_palace_index_x2 >> 1), name, sizeof(name));
+  UpperName(HdMenu_DungeonName(DungeonMap_Index()), name, sizeof(name));
   NameBarSized(x, y + kPageH + kBarGap, name, MapNameFontPixel());
 }
 
@@ -1929,6 +1960,7 @@ void HdInv_MapBackdrop(uint8 *pixels, int pitch, int width, int height) {
   if (st == 0) {
     if (!g_map_shot_ok) {
       // the map opens: its floor is Link's, the cursor beat starts again
+      DungeonMap_SyncFloor();
       g_map_floor = (int8)dung_cur_floor;
       g_cursor_frames = 0;
     }
@@ -2088,6 +2120,7 @@ void HdInv_BeforeRender(Ppu *ppu) {
     g_open_page = -1;
     if (g_page >= NumPages())
       g_page = kPageItems;
+    DungeonMap_SyncFloor();
     g_map_floor = (int8)dung_cur_floor;
     // the free cursor starts on the item on Y
     g_icur = Hud_MenuSlotOf(hud_cur_item);

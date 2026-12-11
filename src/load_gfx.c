@@ -10,6 +10,7 @@
 #include "config.h"
 #include "hud_it.h"
 #include "hd_fspalace.h"
+#include "messaging.h"
 #include "dungeon.h"
 #include "hd_fx.h"
 
@@ -906,6 +907,7 @@ void LoadDungeonMapChr(int dung, uint16 *dst) {
   const uint8 *p = kSpriteTilesets[0x80 | dung];
   for (int i = 0; i < 4; i++)
     LoadSpriteGraphics(dst + i * 0x400, p[i], tmp);
+  DungeonMap_PatchChr(dung, dst);
 }
 
 void LoadDefaultGraphics() {  // 80e2d0
