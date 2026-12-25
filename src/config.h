@@ -39,6 +39,10 @@ enum {
   kKeys_Rewind,
   kKeys_LT,
   kKeys_RT,
+  kKeys_ZoomIn,
+  kKeys_ZoomIn_Last = kKeys_ZoomIn + 2,
+  kKeys_ZoomOut,
+  kKeys_ZoomOut_Last = kKeys_ZoomOut + 1,
   kKeys_Total,
 };
 

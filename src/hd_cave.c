@@ -677,6 +677,7 @@ uint16 HdCave_DarkColor(uint16 rock) {
 // Around the drawing of the lines, once the palette is the one drawn (fades,
 // mirror warp); for the other readers of the colours, HdFx_RealBg
 static uint16 s_dark_saved;
+static int s_doors;  // doors seen since Link is outdoors (HdCave_CharsBeforeRender)
 
 void HdCave_ColorBeforeLines(Ppu *ppu) {
   s_dark_saved = ppu->cgram[kHdCave_DarkColor];
@@ -690,7 +691,6 @@ void HdCave_ColorAfterLines(Ppu *ppu) {
 }
 
 void HdCave_CharsBeforeRender(Ppu *ppu) {
-  static int s_doors;
   s_chars_in = false;
   if (player_is_indoors || ppu->mode != 1) {
     s_doors = 0;
@@ -742,4 +742,18 @@ void HdCave_MakeMap16(uint16 *table) {
 uint16 HdCave_Map16Attr(uint16 m16) {
   return m16 < kMap16_CaveDoor || m16 >= kMap16_CaveEnd ? m16 : m16 >= kMap16_CaveGrass ? m16 - kMap16_CaveGrass + kGrass : m16 >= kMap16_CaveLip ? 0x233 : m16 == kMap16_CaveTop || m16 == kMap16_CaveTop + 1 ? 0x783 :
          m16 == kMap16_CaveSouth + 3 || m16 < kMap16_CaveDoor + 2 ? 0x785 : 0xdb4;
+}
+
+// Rewind only (zelda_rtl.c Rewind_FrameIO): the door Link goes out of
+void HdCave_RewindIO(SaveLoadFunc *func, void *ctx) {
+#define F(v) func(ctx, &v, sizeof(v));
+  F(s_leaving_north)
+#undef F
+}
+
+// Rewind only (zelda_rtl.c Rewind_DrawIO): the doors on the screen
+void HdCave_RewindDrawIO(SaveLoadFunc *func, void *ctx) {
+#define F(v) func(ctx, &v, sizeof(v));
+  F(s_doors)
+#undef F
 }

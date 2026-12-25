@@ -248,6 +248,7 @@
     <ClCompile Include="src\hd_pit.c" />
     <ClCompile Include="src\hd_par.c" />
     <ClCompile Include="src\hd_view.c" />
+    <ClCompile Include="src\hd_zoom.c" />
     <ClCompile Include="src\hd_cheats.c" />
     <ClCompile Include="src\hd_rumble.c" />
     <ClCompile Include="src\hd_achieve.c" />

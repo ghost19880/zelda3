@@ -10,6 +10,7 @@
 #include "hd_fx.h"
 #include "hd_triforce.h"
 #include "hd_view.h"
+#include "hd_zoom.h"
 
 #define CODE(...) #__VA_ARGS__
 
@@ -585,12 +586,19 @@ static void OpenGLRenderer_EndDraw() {
 
   int viewport_x = (drawable_width - viewport_width) >> 1;
   int viewport_y = (drawable_height - viewport_height) >> 1;
-  int lines = g_draw_height, game_scale = 1;
+  // the interface, texts and scan lines: as large as the game's frame, also
+  // when the picture is larger (zoomed out, hd_zoom.c)
+  int ui_w = g_draw_width, ui_h = g_draw_height;
+  if (HdZoom_Big()) {
+    int fx, fy;
+    HdZoom_Frame(&fx, &fy, &ui_w, &ui_h);
+  }
+  int lines = ui_h, game_scale = 1;
   while (lines > 240)
     lines >>= 1, game_scale <<= 1;  // 4x pictures (HD Mode 7) still have the game's lines
   g_mc_view[0] = (float)viewport_x, g_mc_view[1] = (float)viewport_y;
   g_mc_view[2] = (float)viewport_width, g_mc_view[3] = (float)viewport_height;
-  g_mc_game[0] = (float)(g_draw_width / game_scale), g_mc_game[1] = (float)lines;
+  g_mc_game[0] = (float)(ui_w / game_scale), g_mc_game[1] = (float)lines;
 
   glBindTexture(GL_TEXTURE_2D, g_texture.gl_texture);
   // GBA view (hd_view.c): only the part shown, HUD and menus go over it later
@@ -650,20 +658,27 @@ static void OpenGLRenderer_EndDraw() {
                 part_w, part_h, GL_LINEAR, viewport_x, viewport_y, viewport_width, viewport_height);
 
   // HUD, texts and menus over the GBA view
+  static unsigned int hud_texture;
+  int hud_w, hud_h;
+  const uint32 *hud = HdView_Hud(&hud_w, &hud_h);
+  if (hud)
+    DrawOverlay(&hud_texture, hud, 0, 0, hud_w, hud_h, 1, hud_w, hud_h,
+                g_config.linear_filtering ? GL_LINEAR : GL_NEAREST,
+                viewport_x, viewport_y, viewport_width, viewport_height);
   if (HdView_Ui())
-    DrawOverlay(&g_ui_texture, HdView_Ui(), 0, 0, g_draw_width, g_draw_height, 1, g_draw_width, g_draw_height,
+    DrawOverlay(&g_ui_texture, HdView_Ui(), 0, 0, ui_w, ui_h, 1, ui_w, ui_h,
                 g_config.linear_filtering ? GL_LINEAR : GL_NEAREST,
                 viewport_x, viewport_y, viewport_width, viewport_height);
 
   // Testo nitido: il riquadro dei dialoghi viene ridisegnato sopra, ingrandito
   // 4x con un algoritmo per pixel art e senza passare dallo shader.
   const uint32 *overlay_pixels = NULL;
-  if (HdText_GetRect(g_draw_width, g_draw_height, &rx, &ry, &rw, &rh))
+  if (HdText_GetRect(ui_w, ui_h, &rx, &ry, &rw, &rh))
     overlay_pixels = HdText_Scale4x(HdView_Frame() ? (const uint8 *)HdView_Frame() : g_screen_buffer,
-                                    g_draw_width * 4, rx, ry, rw, rh);
+                                    ui_w * 4, rx, ry, rw, rh);
   if (overlay_pixels)
     DrawOverlay(&g_overlay_texture, overlay_pixels, rx, ry, rw, rh, 4,
-                g_draw_width, g_draw_height, GL_LINEAR, viewport_x, viewport_y, viewport_width, viewport_height);
+                ui_w, ui_h, GL_LINEAR, viewport_x, viewport_y, viewport_width, viewport_height);
 
   if (compose) {
     glBindFramebuffer(GL_FRAMEBUFFER, 0);

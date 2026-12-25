@@ -62,4 +62,8 @@ void HdStats_LoadedState(void);
 void HdStats_RupeesBefore(void);
 void HdStats_RupeesAfter(void);
 
+#include "snes/saveload.h"
+// Rewind only (zelda_rtl.c Rewind_FrameIO): the second being played, the rupees of the last frame
+void HdStats_RewindIO(SaveLoadFunc *func, void *ctx);
+
 #endif  // ZELDA3_HD_STATS_H_

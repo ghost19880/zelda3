@@ -4698,10 +4698,11 @@ void LinkState_TreePull() {  // 87b416
     if (!sign8(--some_animation_timer))
       goto out;
     int j = ++link_var30d;
-    some_animation_timer_steps = kGrabWall_AnimSteps[j];
-    some_animation_timer = kGrabWall_AnimTimer[j];
-    if (j != 7)
+    if (j != 7) {  // the tables have 7 entries, and the end sets both below
+      some_animation_timer_steps = kGrabWall_AnimSteps[j];
+      some_animation_timer = kGrabWall_AnimTimer[j];
       goto out;
+    }
 
     link_grabbing_wall = 0;
     link_var30d = 0;

@@ -51,6 +51,7 @@ enum {
 // del gioco, e la posizione verticale vera di ogni pezzo si ricostruisce al
 // disegno (ResolveSpritePositions); non nella copia di un'area vicina
 extern bool g_view_valid, g_hd_neighbor_tick;
+extern bool g_zoom_rec;  // zoomed out: every piece is kept (hd_zoom.c)
 // Voci OAM scritte con la y vera 0xf0 (16 pixel sopra lo schermo del gioco),
 // che la PPU altrimenti prenderebbe per nascoste (il soldato al bordo d'area
 // restava senza corpo); si azzera a ogni frame con il buffer OAM
@@ -75,13 +76,13 @@ extern int g_view_extra_bottom;
 // in a neighbour area's copy), anywhere
 static inline bool SpriteDraw_YVisible(uint16 y) {
   return (uint16)(y + 0x10 + g_view_extra_top) < 0x100 + g_view_extra_top + g_view_extra_bottom ||
-         (g_view_valid && !g_hd_neighbor_tick);
+         (g_view_valid && (!g_hd_neighbor_tick || g_zoom_rec));
 }
 
 // A piece whose true row is 0xf0 (16 pixels above the game camera, in the
 // view's rows beyond it) is shown, not taken for a hidden one
 static inline void SpriteDraw_MarkF0(OamEnt *oam, uint16 y) {
-  if (!g_hd_neighbor_tick)
+  if (!g_hd_neighbor_tick || g_zoom_rec)
     g_oam_real_f0[oam - oam_buf] = (uint8)y == 0xf0 && (g_view_valid || g_view_extra_top || g_view_extra_bottom);
 }
 

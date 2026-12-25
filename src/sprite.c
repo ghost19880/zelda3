@@ -28,6 +28,7 @@
 #include "hd_achieve.h"
 #include "hd_chime.h"
 #include "hd_cave.h"
+#include "hd_zoom.h"
 static const uint16 kOamGetBufferPos_Tab0[6] = {0x171, 0x201, 0x31, 0xc1, 0x141, 0x1d1};
 static const uint16 kOamGetBufferPos_Tab1[48] = {
    0x30,  0x50,  0x80,  0xb0,  0xe0, 0x110, 0x140, 0x170, 0x1d0, 0x1d4, 0x1dc, 0x1e0, 0x1e4, 0x1ec, 0x1f0, 0x1f8,
@@ -606,9 +607,11 @@ static int Overworld_AllocSprite(uint8 type) {
     // A probe has no place in the area's table (sprite_N_word 0xffff): a
     // soldier just loaded where a probe was keeps its old sprite_C until its
     // first step, and with all the enemies loaded in one frame the next one
-    // took its place (the soldier never showed and stayed "loaded")
-    if (sprite_state[i] == 0 || sprite_type[i] == 0x41 && sprite_C[i] != 0 && sprite_N_word[i] == 0xffff &&
-        !HdWorld_Carried(i))
+    // took its place (the soldier never showed and stayed "loaded"). The SNES
+    // does the same: without the continuous world it is one of the bug fixes
+    if (sprite_state[i] == 0 || sprite_type[i] == 0x41 && sprite_C[i] != 0 && !HdWorld_Carried(i) &&
+        (sprite_N_word[i] == 0xffff ||
+         !(enhanced_features0 & (kFeatures0_MiscBugFixes | kFeatures0_ContinuousWorld))))
       break;
   }
   return i;
@@ -1255,6 +1258,7 @@ void Sprite_Main() {  // 868328
   g_hd_spawner = kHdSpawnerOverlord;  // i generatori non sono azioni di Link
   Overlord_Main();
   g_hd_spawner = -1;
+  HdZoom_StepBegin();
   archery_game_out_of_arrows = 0;
   memset(g_sprite_oam_owner, 0xff, sizeof(g_sprite_oam_owner));
   memset(g_cached_oam_ref, 0, sizeof(g_cached_oam_ref));
@@ -1294,8 +1298,11 @@ void Sprite_Main() {  // 868328
     HdWorld_SpriteEnd(i, g_sprite_offscreen[i] != 0);
     // fuori dalla vista: niente pezzi sullo schermo e niente suoni
     bool hide = g_sprite_offscreen[i] != 0;
-    if (hide) {
+    // zoomed out: drawn from its own list, not from the OAM (hd_zoom.c)
+    bool keep = HdZoom_KeepSprite(i, hide);
+    if (hide)
       sound_effect_1 = sfx1, sound_effect_2 = sfx2;
+    if (hide || keep) {
       memcpy(oam_region_base, region_base, sizeof(region_base));
       memcpy(oam_alloc_arr1, region_wrap, sizeof(region_wrap));
       g_oam_spill_top = spill_top;
@@ -1303,9 +1310,12 @@ void Sprite_Main() {  // 868328
     for (int j = 0; j < 128; j++) {
       if (WORD(oam_buf[j].charnum) == 0xffff)
         WORD(oam_buf[j].charnum) = saved[j];
-      else if (hide)  // le voci tornano com'erano prima di lui
+      else if (hide || keep) {  // le voci tornano com'erano prima di lui
+        if (keep)
+          HdZoom_AddPiece(i, oam_buf[j].x, oam_buf[j].y, oam_buf[j].charnum, oam_buf[j].flags,
+                          g_ram[0xa20 + j], g_oam_real_f0[j] != 0);
         oam_buf[j] = full[j], g_ram[0xa20 + j] = ext[j], g_oam_real_f0[j] = real_f0[j];
-      else {
+      } else {
         g_sprite_oam_owner[j] = i;
         g_sprite_oam_bits[j] = g_oam_bits[j] & 0xe;
       }
@@ -2168,7 +2178,8 @@ bool Sprite_PrepOamCoordOrDoubleRet(int k, PrepOamCoordsRet *ret) {  // 86e41e
         Sprite_KillSelf(k);
       }
     }
-    out_of_bounds = true;
+    // (zoomed out it draws all the same, HdZoom_KeepSprite)
+    out_of_bounds = !(g_zoom_rec && g_sprite_offscreen[k]);
   }
   ret->x = R0;
   ret->y = R2;

@@ -148,6 +148,8 @@ void Palette_AnimGetMasterSword();
 void Palette_AnimGetMasterSword2();
 void Palette_AnimGetMasterSword3();
 void Overworld_DwDeathMountainPaletteAnimation();
+bool Overworld_HasAnimatedPalette(int area);
+const uint16 *Overworld_BarrierColors(int area);
 void Overworld_LoadEventOverlay();
 void Ancilla_TerminateWaterfallSplashes();
 void Overworld_GetPitDestination();
@@ -193,3 +195,8 @@ void OverworldEntrance_PlayJingle();
 void OverworldEntrance_DrawManyTR();
 void Overworld_AnimateEntrance_GanonsTower();
 void OverworldEntrance_AdvanceAndBoom();
+
+#include "snes/saveload.h"
+// Rewind only (zelda_rtl.c Rewind_FrameIO): what moves outside the RAM
+void Overworld_RewindIO(SaveLoadFunc *func, void *ctx);
+

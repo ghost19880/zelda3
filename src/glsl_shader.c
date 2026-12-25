@@ -3,6 +3,7 @@
 #include "glsl_shader.h"
 #include "hd_fx.h"
 #include "hd_view.h"
+#include "hd_zoom.h"
 #include "hd_world.h"
 #include "hd_inv.h"
 #include "util.h"
@@ -607,12 +608,19 @@ static void GlslShader_SetShaderVars(GlslShader *gs, RenderCtx *ctx, int pass) {
   if (p->unif.ScrollOffset >= 0) {
     // Vista spostata e interpolazione spostano il fondale disegnato
     float scroll_offset[2] = { (float)(ZELDA_BG2HOFS + g_render_bias_x), (float)(ZELDA_BG2VOFS + g_render_bias_y) };
+    int zx, zy, zw, zh, zfx, zfy;
+    bool zoom = HdZoom_PictureWorld(&zx, &zy, &zw, &zh);
+    if (zoom) {  // zoomed out: the corner of the larger picture
+      scroll_offset[0] = (float)zx, scroll_offset[1] = (float)zy - 1;
+      HdZoom_Frame(&zfx, &zfy, &zw, &zh);
+      scroll_offset[0] += (zw - 256) / 2;  // (as with the game's frame)
+    }
     if (ZELDA_MAIN_MODULE == 20)  // prologo: sala del trono che scorre (Attract_ThroneRoom)
       scroll_offset[0] = (float)ZELDA_BG2HOFS_REG, scroll_offset[1] = (float)ZELDA_BG2VOFS_REG;
     int msx, msy;  // modern dungeon map: where the frame of the game was kept
     if (HdInv_MapShotScroll(&msx, &msy))
       scroll_offset[0] = (float)msx, scroll_offset[1] = (float)msy;
-    if (HdView_Active()) {  // GBA view: the picture starts inside the frame
+    if (HdView_Active() && !zoom) {  // GBA view: the picture starts inside the frame
       int vx, vy, vw, vh;
       HdView_Rect(&vx, &vy, &vw, &vh);
       scroll_offset[0] += vx, scroll_offset[1] += vy;

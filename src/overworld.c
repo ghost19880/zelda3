@@ -393,9 +393,11 @@ static const LakeTile kLakeClearing22[] = {
   // un palo della staccionata in piu' sul bordo, attaccato a quella
   // dell'area 0x1b: senza mondo continuo Link non resta incastrato nell'angolo
   {31, 24, 0x338},
+  // the water beside the bank, as along the rest of the diagonal
+  {31, 20, 0x2f8},
 };
 static const LakeTile kLakeClearing1b[] = {
-  {0, 53, 0x399}, {0, 54, 0x39a}, {0, 55, 0x290}, {1, 55, 0x39b},
+  {0, 53, 0x399}, {0, 54, 0x39a}, {0, 55, 0x233}, {1, 55, 0x233},
   {0, 56, 0x338}, {1, 56, 0x338}, {2, 56, 0x338},
   {0, 57, 0x34}, {1, 57, 0x34}, {2, 57, 0x34},
   {0, 58, 0xaf}, {1, 58, 0x7e},
@@ -421,9 +423,9 @@ static void Overworld_LakeClearing(bool live) {
   bool dark = overworld_screen_index & 0x40;
   if (area == 0x22) {
     p = kLakeClearing22, n = countof(kLakeClearing22);
-    // il palo e' l'ultimo aggiunto: cosi' arriva anche nei salvataggi rapidi
-    // fatti quando c'era gia' il resto
-    if (dung_bg2[XY(22, 26)] == 0xae && dung_bg2[XY(31, 24)] == 0x338)
+    // the last one added: so it comes also in the quick saves made when the
+    // rest was already there
+    if (dung_bg2[XY(22, 26)] == 0xae && dung_bg2[XY(31, 20)] == 0x2f8)
       return;
   } else if (area == 0x1b) {
     p = kLakeClearing1b, n = countof(kLakeClearing1b);
@@ -432,7 +434,7 @@ static void Overworld_LakeClearing(bool live) {
     // means it is missing; once lifted the block changes and the rock is not
     // put back
     bool no_rock = dark && dung_bg2[XY(2, 57)] == 0x34;
-    if (dung_bg2[XY(2, 56)] == 0x338 && dung_bg2[XY(1, 55)] == 0x39b && !no_rock)
+    if (dung_bg2[XY(2, 56)] == 0x338 && dung_bg2[XY(1, 55)] == 0x233 && !no_rock)
       return;
   } else {
     return;
@@ -453,6 +455,24 @@ static void Overworld_LakeClearing(bool live) {
   }
   if (area == 0x1b && dark)
     PutMap16(XY(2, 57) * 2, kLakeDarkRock, live);
+  if (live)
+    nmi_load_bg_from_vram = 1;
+}
+
+// River east of the village (areas 0x1a and 0x5a): the west bank is in the area
+// of the village, the water beside it in this one, where the game has no shore
+// for it. With the continuous world the two are seen together: the shore is
+// added, and taken away when the option is turned off
+static void Overworld_RiverShore(bool live) {
+  static const uint16 kShore[8] = { 0x2f8, 0x2c5, 0x2c5, 0x2c5, 0x2c5, 0x2c5, 0x2c5, 0x2d1 };
+  enum { kWater = 0x2cd };
+  if (overworld_screen_index != 0x1a && overworld_screen_index != 0x5a)
+    return;
+  bool on = (enhanced_features0 & kFeatures0_ContinuousWorld) != 0;
+  if ((dung_bg2[XY(0, 18)] == kShore[0]) == on)
+    return;
+  for (int i = 0; i < countof(kShore); i++)
+    PutMap16(XY(0, 18 + i) * 2, on ? kShore[i] : kWater, live);
   if (live)
     nmi_load_bg_from_vram = 1;
 }
@@ -1013,12 +1033,12 @@ void OverworldOverlay_HandleRain() {  // 82a4cd
   else
   // Con la pioggia migliorata i lampi li disegna hd_fx.c, piu' morbidi
   if (frame_counter == 3 || frame_counter == 88) {
-    CGADSUB_copy = g_config.fx_rain ? 0x72 : 0x32;
+    CGADSUB_copy = HdFx_RainOn() ? 0x72 : 0x32;
   } else if (frame_counter == 5 || frame_counter == 44 || frame_counter == 90) {
     CGADSUB_copy = 0x72;
   } else if (frame_counter == 36) {
     sound_effect_1 = 54;
-    CGADSUB_copy = g_config.fx_rain ? 0x72 : 0x32;
+    CGADSUB_copy = HdFx_RainOn() ? 0x72 : 0x32;
   }
   if (frame_counter & 3)
     return;
@@ -1184,7 +1204,7 @@ static void Overworld_LakeGuard(void) {
 
 void Module09_00_PlayerControl() {  // 82a53c
   if (!nmi_load_bg_from_vram)
-    Overworld_GbaAddTiles(true), Overworld_LakeClearing(true), Overworld_DarkWorldShopsGba(true), Overworld_FourSwordsPalace(true), HdCave_PlayerControl();
+    Overworld_GbaAddTiles(true), Overworld_LakeClearing(true), Overworld_RiverShore(true), Overworld_DarkWorldShopsGba(true), Overworld_FourSwordsPalace(true), HdCave_PlayerControl();
   Overworld_LakeGuard();
   if (!(flag_custom_spell_anim_active | flag_is_link_immobilized | flag_block_link_menu | trigger_special_entrance)) {
     if (filtered_joypad_H & 0x10) {
@@ -1236,6 +1256,10 @@ static void ResetAncillaKeepThrown(void);
 // 0, e mette in current_area_of_player il quadrato dell'area corrente
 // accanto a Link, da cui il gioco ricava l'area nuova.
 enum { kSeamMargin = 3 };
+// Link pushing still against the border (last place, frames)
+static uint16 g_seam_last_x, g_seam_last_y;
+static uint8 g_seam_still;
+
 static int SeamlessCrossing(void) {
   int a = BYTE(overworld_screen_index) & 0x3f;
   int ax = kOverworld_OffsetBaseX[a], ay = kOverworld_OffsetBaseY[a];
@@ -1258,12 +1282,10 @@ static int SeamlessCrossing(void) {
   // pixel dal bordo in alto, 6 a sinistra, 0x1c in basso e 0x18 a destra),
   // qui Link ci sbatte contro e resta fermo. Se spinge verso il bordo da
   // fermo dentro quella fascia, passa e si mette appena oltre il confine
-  static uint16 last_x, last_y;
-  static uint8 still;
-  bool moved = link_x_coord != last_x || link_y_coord != last_y;
-  last_x = link_x_coord, last_y = link_y_coord;
-  still = moved || link_player_handler_state != 0 ? 0 : still < 255 ? still + 1 : 255;
-  if (still < 2)
+  bool moved = link_x_coord != g_seam_last_x || link_y_coord != g_seam_last_y;
+  g_seam_last_x = link_x_coord, g_seam_last_y = link_y_coord;
+  g_seam_still = moved || link_player_handler_state != 0 ? 0 : g_seam_still < 255 ? g_seam_still + 1 : 255;
+  if (g_seam_still < 2)
     return 0;
   int tx = (int16)link_x_coord - ax, ty = (int16)link_y_coord - ay;
   int d = (link_direction & 8) && ty < 4 && ay > 0 ? 8 :
@@ -1279,7 +1301,7 @@ static int SeamlessCrossing(void) {
   else if (d == 1)
     link_x_coord = ax + s - 8 + kSeamMargin;
   if (d)
-    still = 0, last_x = link_x_coord, last_y = link_y_coord;
+    g_seam_still = 0, g_seam_last_x = link_x_coord, g_seam_last_y = link_y_coord;
   return d;
 }
 
@@ -1376,8 +1398,23 @@ after:
     mosaic_level = 0;
   } else {
     uint8 sc = overworld_screen_index;
+    // Continuous world: from one area of the Dark World Death Mountain to the
+    // next the animated colours go on from where they are (lightning, barrier
+    // of Ganon's Tower), instead of a frame with the loaded ones
+    uint16 shown[0x60], loaded[0x60];
+    memcpy(shown, main_palette_buffer + 0x20, sizeof(shown));
+    memcpy(loaded, aux_palette_buffer + 0x20, sizeof(loaded));
     Overworld_LoadPalettes(kOverworldBgPalettes[sc], overworld_sprite_palettes[sc]);
     Overworld_CopyPalettesToCache();
+    if (InstantWorldTransition() && Overworld_HasAnimatedPalette(old_screen) && Overworld_HasAnimatedPalette(sc)) {
+      for (int i = 0; i < 0x60; i++)
+        if (aux_palette_buffer[0x20 + i] == loaded[i])
+          main_palette_buffer[0x20 + i] = shown[i];
+      if ((old_screen == 0x47) != (sc == 0x47)) {
+        const uint16 *own = Overworld_BarrierColors(sc);
+        memcpy(main_palette_buffer + 0x68, own ? own : aux_palette_buffer + 0x68, 16);
+      }
+    }
   }
 }
 
@@ -3311,6 +3348,7 @@ void Overworld_DecompressAndDrawAllQuadrants() {  // 82f54a
   Overworld_DecompressAndDrawOneQuadrant((uint16 *)&g_ram[0x3040], si + 9);
   Overworld_GbaAddTiles(false);
   Overworld_LakeClearing(false);
+  Overworld_RiverShore(false);
   Overworld_DarkWorldShopsGba(false);
   Overworld_FourSwordsPalace(false);
   HdCave_OverworldTiles(false);
@@ -3751,19 +3789,21 @@ void Palette_AnimGetMasterSword3() {  // 8ef48c
 // The last color (0x6f) is not in the goal: it only swells around its own
 // value. The GBA keeps counter and phase in its RAM; here they stay outside
 // the game's RAM
+static uint8 g_barrier_count, g_barrier_falling;
+static uint16 g_barrier_goal[7];
+static GbaLightning g_dw_lightning;  // (Overworld_DwDeathMountainPaletteAnimation)
+
 static void Overworld_GbaTowerBarrier(void) {
-  static uint8 count, falling;
-  static uint16 goal[7];
-  if (!(count & 0x3f)) {
-    count += 0x41;
-    memcpy(goal, &kDwPaletteAnim2[(count >> 6) * 8], sizeof(goal));
+  if (!(g_barrier_count & 0x3f)) {
+    g_barrier_count += 0x41;
+    memcpy(g_barrier_goal, &kDwPaletteAnim2[(g_barrier_count >> 6) * 8], sizeof(g_barrier_goal));
     return;
   }
   if (!(frame_counter & 1))
     return;
   for (int i = 0; i < 8; i++) {
-    uint16 t = i < 7 ? goal[i] : aux_palette_buffer[0x6f];
-    if (!falling) {
+    uint16 t = i < 7 ? g_barrier_goal[i] : aux_palette_buffer[0x6f];
+    if (!g_barrier_falling) {
       uint16 b = 0;
       for (int sh = 0; sh < 15; sh += 5)
         b |= IntMin((t >> sh & 31) + 12, 31) << sh;
@@ -3771,13 +3811,13 @@ static void Overworld_GbaTowerBarrier(void) {
     }
     main_palette_buffer[0x68 + i] = GbaFlash_StepColor(main_palette_buffer[0x68 + i], t);
   }
-  count++;
+  g_barrier_count++;
   flag_update_cgram_in_nmi++;
-  if ((count & 0x3f) > 0x20) {
-    count &= 0xc0;
-    if (!falling)
-      count++;
-    falling = !falling;
+  if ((g_barrier_count & 0x3f) > 0x20) {
+    g_barrier_count &= 0xc0;
+    if (!g_barrier_falling)
+      g_barrier_count++;
+    g_barrier_falling = !g_barrier_falling;
   }
 }
 
@@ -3797,8 +3837,7 @@ void Overworld_DwDeathMountainPaletteAnimation() {  // 8ef582
       0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77,
       0x79, 0x7a, 0x7b, 0x7c, 0x7d, 0x7e, 0x7f,
     };
-    static GbaLightning lightning;
-    GbaFlash_PaletteLightning(&lightning, kIdx, kDwPaletteAnim, 35, true);
+    GbaFlash_PaletteLightning(&g_dw_lightning, kIdx, kDwPaletteAnim, 35, true);
   } else if (fc == 5 || fc == 44 || fc == 90) {
     for (int i = 1; i < 8; i++) {
       main_palette_buffer[0x30 + i] = aux_palette_buffer[0x30 + i];
@@ -3831,6 +3870,23 @@ void Overworld_DwDeathMountainPaletteAnimation() {  // 8ef582
   }
   for (int i = 0; i < 8; i++)
     main_palette_buffer[0x68 + i] = kDwPaletteAnim2[yy + i];
+}
+
+// The three areas of the Dark World Death Mountain, whose palette the game
+// animates (Overworld_DwDeathMountainPaletteAnimation)
+bool Overworld_HasAnimatedPalette(int area) {
+  return area == 0x43 || area == 0x45 || area == 0x47;
+}
+
+// Colours 0x68-0x6f of a Dark World Death Mountain area right now, as
+// Overworld_DwDeathMountainPaletteAnimation sets them when Link is there
+// (NULL: as loaded). For the areas next door of the continuous world
+const uint16 *Overworld_BarrierColors(int area) {
+  if (area == 0x47)
+    return &kDwPaletteAnim2[32];
+  if ((save_ow_event_info[0x43] & 0x20) || (enhanced_features0 & kFeatures0_DimFlashesGba))
+    return NULL;
+  return &kDwPaletteAnim2[(frame_counter & 0xc) * 2];
 }
 
 void Overworld_LoadEventOverlay() {  // 8ef652
@@ -5409,3 +5465,11 @@ void OverworldEntrance_AdvanceAndBoom() {  // 9bd00e
   sound_effect_2 = 7;
 }
 
+// Rewind only (zelda_rtl.c Rewind_FrameIO): the slow lightning and barrier of Death Mountain,
+// Link pushing against the border of an area
+void Overworld_RewindIO(SaveLoadFunc *func, void *ctx) {
+#define F(v) func(ctx, &v, sizeof(v));
+  F(g_barrier_count) F(g_barrier_falling) F(g_barrier_goal) F(g_dw_lightning)
+  F(g_seam_last_x) F(g_seam_last_y) F(g_seam_still)
+#undef F
+}

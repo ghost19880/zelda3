@@ -54,4 +54,9 @@ bool HdInv_MiniMapOn(void);
 void HdInv_DrawMiniMap(uint8 *pixels, int pitch, int width, int height, int scale, int bri,
                        int edge_r, int edge_b, int drop);
 
+#include "snes/saveload.h"
+// Rewind only (zelda_rtl.c): per game frame and per draw
+void HdInv_RewindIO(SaveLoadFunc *func, void *ctx);
+void HdInv_RewindDrawIO(SaveLoadFunc *func, void *ctx);
+
 #endif  // ZELDA3_HD_INV_H_

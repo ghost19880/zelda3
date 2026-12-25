@@ -70,4 +70,10 @@ bool HdWater_IsFallCellAt(int wx, int wy);
 #include "snes/saveload.h"
 void HdWater_RewindIO(SaveLoadFunc *func, void *ctx);
 
+// The attributes of the still room, every game frame
+void HdWater_KeepAttrs(void);
+// Rewind only (zelda_rtl.c): per game frame and per draw
+void HdWater_RewindKeptIO(SaveLoadFunc *func, void *ctx);
+void HdWater_RewindDrawIO(SaveLoadFunc *func, void *ctx);
+
 #endif  // ZELDA3_HD_WATER_H_

@@ -202,4 +202,8 @@ bool FsPalace_SpriteBelow(int k);
 // Sprite drawn after all the others (OAM region B): Arrghus with his puffs
 bool FsPalace_SpriteLast(int k);
 
+#include "snes/saveload.h"
+// Rewind only (zelda_rtl.c Rewind_FrameIO): what is outside the RAM
+void FsPalace_RewindIO(SaveLoadFunc *func, void *ctx);
+
 #endif  // ZELDA3_HD_FSPALACE_H_

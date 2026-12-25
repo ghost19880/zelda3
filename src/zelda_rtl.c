@@ -179,7 +179,9 @@ extern int g_lamp_cone_idx;
 #include "hd_trans.h"
 #include "hd_triforce.h"
 #include "hd_view.h"
+#include "hd_zoom.h"
 #include "overworld.h"
+#include "dungeon.h"
 #include "player.h"
 #include "ancilla.h"
 #include "hd_fspalace.h"
@@ -1053,6 +1055,16 @@ static void ApplyRenderBias() {
   ppu->objBiasX = obj_x, ppu->objBiasY = obj_y;
 }
 
+// The bands beside the 256 pixels that show the place: the next game frame reads
+// them (Sprite_PrepOamCoordOrDoubleRet pauses the enemies out of them), so they are
+// worked out after every game frame, not only when one is drawn. Before, in
+// turbo and in the rewind the enemies in the bands followed another frame's
+static void UpdateSideSpace(void) {
+  ApplyRenderBias();
+  if (g_zenv.ppu->extraLeftRight != 0 || (g_zenv.ppu->renderFlags & kPpuRenderFlags_Height240))
+    ConfigurePpuSideSpace();
+}
+
 extern uint8 g_link_oam_ground[128];  // player_oam.c
 int LinkOam_DrawnHeight(void);        // player_oam.c
 extern uint8 g_link_oam_mask[128], g_link_oam_real_f0[128], g_sprite_oam_owner[128], g_oam_real_f0[128];
@@ -1488,6 +1500,21 @@ static void ZeldaDrawPpuFrameWith(uint8 *pixel_buffer, size_t pitch, uint32 rend
   int height = render_flags & kPpuRenderFlags_Height240 ? 240 : 224;
   // Width of the rendered frame, wide-screen bands included
   int frame_w = 256 + 2 * g_zenv.ppu->extraLeftRight;
+  // 3:2 as on the GBA: which part of the frame is shown, BG3 drawn apart
+  HdView_BeforeRender(g_zenv.ppu, frame_w, height);
+  // Zoom: the picture is larger than the frame, which the PPU draws as always
+  // at its place inside it (hd_zoom.c)
+  int pic_w = frame_w, pic_h = height, pic_x = 0, pic_y = 0;
+  if (HdZoom_Big()) {
+    int vx, vy, vw, vh;
+    HdView_Rect(&vx, &vy, &vw, &vh);
+    HdZoom_Place((int16)BG2HOFS_copy + g_render_bias_x - g_zenv.ppu->extraLeftRight,
+                 (int16)BG2VOFS_copy + g_render_bias_y + 1, vx + vw / 2, vy + vh / 2);
+    HdZoom_Size(&pic_w, &pic_h);
+    HdZoom_Frame(&pic_x, &pic_y, &vw, &vh);
+    g_zenv.ppu->renderBuffer = pixel_buffer + pic_y * pitch + pic_x * 4;
+  }
+  int pic_at = pic_y * pic_w + pic_x;
 
   SpriteInterpPatch(g_zenv.ppu);
   ResolveSpritePositions(g_zenv.ppu);
@@ -1520,8 +1547,14 @@ static void ZeldaDrawPpuFrameWith(uint8 *pixel_buffer, size_t pitch, uint32 rend
   HudIt_BeforeRender(g_zenv.ppu);
   Overworld_GbaCharsBeforeRender(g_zenv.ppu);
   HdFx_IrisBeforeRender(g_zenv.ppu);
-  HdFx_ShadowsBeforeRender(g_zenv.ppu, frame_w, height);
-  HdWater_BeforeRender(g_zenv.ppu, frame_w, height);
+  HdFx_ShadowsBeforeRender(g_zenv.ppu, pic_w, pic_h);
+  HdWater_BeforeRender(g_zenv.ppu, pic_w, pic_h);
+  if (pic_at) {
+    Ppu *ppu = g_zenv.ppu;
+    if (ppu->floorCoverOut) ppu->floorCoverOut += pic_at;
+    if (ppu->objShadowOut) ppu->objShadowOut += pic_at;
+    if (ppu->objMathOut) ppu->objMathOut += pic_at;
+  }
   HdFx_IceBeforeRender(g_zenv.ppu);
   HdFx_DiveBeforeRender(g_zenv.ppu);
   HdFx_AsBgBeforeRender(g_zenv.ppu);
@@ -1537,8 +1570,6 @@ static void ZeldaDrawPpuFrameWith(uint8 *pixel_buffer, size_t pitch, uint32 rend
   HdWorld_WarpBeforeRender();
   // dissolvenze delle palette: lo stesso per il fondale (vedi hd_fx.c)
   HdFx_FadeBeforeRender(g_zenv.ppu);
-  // 3:2 as on the GBA: which part of the frame is shown, BG3 drawn apart
-  HdView_BeforeRender(g_zenv.ppu, frame_w, height);
   // sharp Triforce: its sprites left out of the frame and measured
   HdTri_BeforeRender(g_zenv.ppu, frame_w, height);
 
@@ -1551,8 +1582,10 @@ static void ZeldaDrawPpuFrameWith(uint8 *pixel_buffer, size_t pitch, uint32 rend
     g_zenv.ppu->cgram[0x10] = kHdMaxDigitBgr15;
   HdFx_GreyBeforeRender(g_zenv.ppu);
   // GBA night: over the finished picture (the old renderer mixes it itself)
-  HdFx_VeilBeforeRender(g_zenv.ppu, frame_w, height, (render_flags & kPpuRenderFlags_NewRenderer) &&
+  HdFx_VeilBeforeRender(g_zenv.ppu, pic_w, pic_h, (render_flags & kPpuRenderFlags_NewRenderer) &&
                         PpuGetCurrentRenderScale(g_zenv.ppu, render_flags) == 1);
+  if (g_zenv.ppu->gbaTintMask)
+    g_zenv.ppu->gbaTintMask += pic_at;
   HdCave_ColorBeforeLines(g_zenv.ppu);
   HdTrans_OldAreaRender(frame_w, height);
   HdWorld_WarpLine(0);
@@ -1597,6 +1630,9 @@ static void ZeldaDrawPpuFrameWith(uint8 *pixel_buffer, size_t pitch, uint32 rend
   HdFx_FogAfterRender(g_zenv.ppu);
   HudLang_AfterRender(g_zenv.ppu);
   Hud_FsSwordsAfterRender(g_zenv.ppu, fs_swords_pal);
+  // from here on the whole picture
+  HdZoom_SceneBegin(g_zenv.ppu);
+  frame_w = pic_w, height = pic_h;
   HdWorld_Composite(pixel_buffer, (int)pitch, frame_w, height);
   HdFx_RainAfterComposite(g_zenv.ppu);
   HdWorld_WarpMask(pixel_buffer, (int)pitch, frame_w, height);
@@ -1659,6 +1695,7 @@ static void ZeldaDrawPpuFrameWith(uint8 *pixel_buffer, size_t pitch, uint32 rend
   SpriteInterpRestore(g_zenv.ppu);
   HdFx_VeilReady(pixel_buffer, (int)pitch, frame_w, height, screen_bri);
   ClearHiddenBands(g_zenv.ppu, pixel_buffer, pitch, frame_w, height);
+  HdZoom_SceneEnd(g_zenv.ppu);
   RoomSeamRestore(g_zenv.ppu);
 }
 
@@ -2468,7 +2505,21 @@ static void Rewind_FrameIO(SaveLoadFunc *func, void *ctx) {
   F(g_seam_prev_room) F(g_seam_prev_x0) F(g_seam_prev_x1) F(g_seam_prev_y1) F(g_seam_snap_valid) F(g_seam_snap)
   F(g_ow_snap) F(g_ow_snap_area)
   F(g_interp_place) F(g_interp_place_frame)
+  F(frame_ctr_dbg)  // the time of the shader: the cloud shadows (glsl_shader.c)
 #undef F
+  HdFx_RewindFrameIO(func, ctx);
+  HdWater_RewindKeptIO(func, ctx);
+  HdWorld_RewindFrameIO(func, ctx);
+  HdHud_RewindIO(func, ctx);
+  HdInv_RewindIO(func, ctx);
+  HdMenu_RewindIO(func, ctx);
+  HdStats_RewindIO(func, ctx);
+  HdCave_RewindIO(func, ctx);
+  FsPalace_RewindIO(func, ctx);
+  Overworld_RewindIO(func, ctx);
+  Dungeon_RewindIO(func, ctx);
+  GbaFlash_RewindIO(func, ctx);
+  Ancilla_RewindIO(func, ctx);
 }
 
 // And what moves when a new game frame is drawn, as HdAnim_DrawIO
@@ -2476,6 +2527,12 @@ static void Rewind_DrawIO(SaveLoadFunc *func, void *ctx) {
   HdView_RewindIO(func, ctx);
   HdLight_RewindKeptIO(func, ctx);
   HdWorld_RewindWarpIO(func, ctx);
+  HdFx_RewindDrawIO(func, ctx);
+  HdWater_RewindDrawIO(func, ctx);
+  HdHud_RewindDrawIO(func, ctx);
+  HdInv_RewindDrawIO(func, ctx);
+  HdCave_RewindDrawIO(func, ctx);
+  HdTri_RewindIO(func, ctx);
 }
 
 // After every game frame (only with a rewind key or button)
@@ -2590,6 +2647,8 @@ bool Rewind_Step(void) {
   HdAnim_DrawIO(&loadFunc, &anim);
   Rewind_DrawIO(&loadFunc, &anim);
   g_rw_loaded = true;
+  HdMenu_RewindFrame();
+  UpdateSideSpace();  // as at the end of the frame loaded
   g_rewind_frame = true;  // no rumble from a frame played again
   ZeldaRunFrame(inputs);
   g_rewind_frame = false;
@@ -2778,11 +2837,77 @@ bool ZeldaRunFrame(int inputs) {
   if (g_zenv.ppu->extraLeftRight != 0 || (g_zenv.ppu->renderFlags & kPpuRenderFlags_Height240))
     RoomSeamRemember();
   OwSeamRemember();
+  HdWater_KeepAttrs();
   ZeldaUpdateCamera();
+  UpdateSideSpace();
   HdWorld_TickNeighbors();  // mondo continuo: nemici delle aree vicine
   HdFx_TickSpriteClocks();  // HD animations of the sprites stop with them
 
   return is_replay;
+}
+
+// Letters of the player's name that some dialogue fonts replaced with letters
+// of their own (LangES and LangSV in assets/text_compression.py): their codes
+// in the US font. They are added to those fonts after the last character
+typedef struct FontMissing {
+  const char *lang;
+  uint8 first;  // code of the first added one
+  uint8 n, us[3];
+} FontMissing;
+static const FontMissing kFontMissing[] = {
+  { "es", 99, 3, { 23, 48, 64 } },  // X w -
+  { "sv", 99, 2, { 14, 64 } },      // O -
+};
+static const FontMissing *g_font_missing;
+static uint8 *g_font_added;  // the font block with the added characters
+
+// The code in the loaded dialogue font of a character of the US font used in
+// the names
+uint8 ZeldaFontCodeOfUs(uint8 c) {
+  const FontMissing *m = g_font_missing;
+  for (int i = 0; m && i < m->n; i++)
+    if (m->us[i] == c)
+      return m->first + i;
+  return c;
+}
+
+// A copy of the loaded font block (characters, widths) with the missing
+// letters taken from the US font
+static void AddUsGlyphs(const char *language) {
+  g_font_missing = NULL;
+  const FontMissing *m = NULL;
+  for (int i = 0; language && i < (int)countof(kFontMissing); i++)
+    if (!strcmp(language, kFontMissing[i].lang))
+      m = &kFontMissing[i];
+  if (!m)
+    return;
+  MemBlk us = kDialogueFont(0);
+  MemBlk us_font = FindIndexInMemblk(us, 0), us_width = FindIndexInMemblk(us, 1);
+  MemBlk font = FindIndexInMemblk(g_zenv.dialogue_font_blk, 0);
+  MemBlk width = FindIndexInMemblk(g_zenv.dialogue_font_blk, 1);
+  if (font.ptr == us_font.ptr || font.size != 0x1000 || us_font.size != 0x1000 ||
+      width.size != m->first || us_width.size <= 64)
+    return;
+  // packed as in the assets: end of the first block, the blocks, blocks - 1
+  size_t size = 2 + font.size + width.size + m->n + 2;
+  uint8 *d = malloc(size), *f = d + 2, *w = f + font.size;
+  if (!d)
+    return;
+  WORD(d[0]) = (uint16)font.size;
+  memcpy(f, font.ptr, font.size);
+  memcpy(w, width.ptr, width.size);
+  for (int i = 0; i < m->n; i++) {
+    int to = m->first + i, from = m->us[i];
+    w[to] = us_width.ptr[from];
+    for (int half = 0; half < 32; half += 16)  // the two tiles, as VWF_RenderSingle
+      memcpy(f + ((to & 0x70) * 2 + (to & 0xf) + half) * 16,
+             us_font.ptr + ((from & 0x70) * 2 + (from & 0xf) + half) * 16, 16);
+  }
+  WORD(d[size - 2]) = 1;
+  free(g_font_added);
+  g_font_added = d;
+  g_zenv.dialogue_font_blk = (MemBlk) { d, size };
+  g_font_missing = m;
 }
 
 void ZeldaSetLanguage(const char *language) {
@@ -2806,6 +2931,7 @@ void ZeldaSetLanguage(const char *language) {
   g_zenv.dialogue_blk = kDialogue(found.ptr[0]);
   g_zenv.dialogue_font_blk = kDialogueFont(found.ptr[1]);
   g_zenv.dialogue_flags = found.ptr[2];
+  AddUsGlyphs(language);
 }
 
 // The dialogue languages in the assets besides US English (always there)

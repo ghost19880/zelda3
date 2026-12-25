@@ -92,3 +92,10 @@ void HdStats_RupeesBefore(void) {
 void HdStats_RupeesAfter(void) {
   g_rupees_last = link_rupees_goal;
 }
+
+// Rewind only (zelda_rtl.c Rewind_FrameIO): the second being played, the rupees of the last frame
+void HdStats_RewindIO(SaveLoadFunc *func, void *ctx) {
+#define F(v) func(ctx, &v, sizeof(v));
+  F(g_time_frames) F(g_rupees_seen) F(g_rupees_last) F(g_last_frame)
+#undef F
+}

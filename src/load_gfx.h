@@ -200,4 +200,8 @@ void GbaFlash_NightWeights(uint8 *violet, uint8 *scene);
 // Numero scelto nella mappa dell'uccello: attributi dello sprite (palette)
 uint8 GbaFlash_FluteNumberFlags(void);
 
+#include "snes/saveload.h"
+// Rewind only (zelda_rtl.c Rewind_FrameIO): the flash of the GBA rain
+void GbaFlash_RewindIO(SaveLoadFunc *func, void *ctx);
+
 #endif // ZELDA3_LOAD_GFX_H_

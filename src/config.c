@@ -48,6 +48,9 @@ static const uint16 kDefaultKbdControls[kKeys_Total] = {
   N, N, _(SDLK_ESCAPE), C(SDLK_k), _(SDLK_m),
   // LT, RT of the controller on the keyboard: Y and U (skipped when taken)
   _(SDLK_y), _(SDLK_u),
+  // ZoomIn, ZoomOut: + and -, also on the keypad (= is the key of + where it
+  // needs Shift)
+  _(SDLK_PLUS), _(SDLK_KP_PLUS), _(SDLK_EQUALS), _(SDLK_MINUS), _(SDLK_KP_MINUS),
 };
 #undef _
 #undef A
@@ -69,6 +72,7 @@ static const KeyNameId kKeyNameId[] = {
   S(ClearKeyLog), S(StopReplay), S(Fullscreen), S(Reset),
   S(Pause), S(PauseDimmed), S(Turbo), S(ReplayTurbo), S(WindowBigger), S(WindowSmaller), S(VolumeUp), S(VolumeDown), S(DisplayPerf), S(ToggleRenderer),
   S(HdMenu), S(CheatKillLink), S(Rewind), S(LT), S(RT),
+  M(ZoomIn), M(ZoomOut),
 };
 #undef S
 #undef M

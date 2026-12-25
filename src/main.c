@@ -30,6 +30,7 @@
 #include "hd_menu.h"
 #include "hd_triforce.h"
 #include "hd_view.h"
+#include "hd_zoom.h"
 #include "hd_fx.h"
 #include "hd_art.h"
 #include "select_file.h"
@@ -43,6 +44,8 @@ static bool g_run_without_emu = 0;
 static bool LoadRom(const char *filename);
 static void LoadLinkGraphics();
 static void RenderNumber(uint8 *dst, size_t pitch, int n, bool big);
+// (marked as the HUD, so the shader leaves it as it is)
+enum { kFpsColor = kPpuLayerHud << 24 | 0xffffff, kFpsShadow = kPpuLayerHud << 24 | 0x404040 };
 static void HandleInput(int keyCode, int modCode, bool pressed);
 static void HandleCommand(uint32 j, bool pressed);
 static bool NameTyping_HandleKey(int keyCode, int keyMod);
@@ -271,14 +274,35 @@ static SDL_HitTestResult HitTestCallback(SDL_Window *win, const SDL_Point *pt, v
   return SDL_HITTEST_NORMAL;
 }
 
-static void DrawPpuFrameWithPerf() {
-  int render_scale = PpuGetCurrentRenderScale(g_zenv.ppu, g_ppu_render_flags);
-  uint8 *pixel_buffer = 0;
-  int pitch = 0;
+// Zoomed out (hd_zoom.c) a draw can take longer than a game frame: on a slow
+// computer some frames are not drawn, the game keeps its speed. Called once
+// for each game frame
+static bool ZoomSkipsDraw(void) {
+  static uint64 last;
+  static double late;
+  static int skipped;
+  uint64 now = SDL_GetPerformanceCounter();
+  late += (double)(now - last) / SDL_GetPerformanceFrequency() - 1.0 / 60;
+  last = now;
+  if (late < 0 || !HdZoom_Big())
+    late = 0;
+  if (late > 3.0 / 60)
+    late = 3.0 / 60;
+  if (late > 0.75 / 60 && skipped < 2) {
+    skipped++;
+    return true;
+  }
+  skipped = 0;
+  return false;
+}
 
-  g_renderer_funcs.BeginDraw(g_snes_width * render_scale,
-                             g_snes_height * render_scale,
-                             &pixel_buffer, &pitch);
+// Turbo: one game frame in 16 is drawn (a replay: one in 128)
+static bool TurboSkipsDraw(bool is_replay, uint32 frame) {
+  return (g_turbo ^ (is_replay & g_replay_turbo)) && (frame & (g_turbo ? 0xf : 0x7f)) != 0;
+}
+
+// The game's picture, timed for the frames per second shown
+static void DrawGamePicture(uint8 *pixel_buffer, int pitch) {
   if (g_display_perf || g_config.display_perf_title) {
     static float history[64], average;
     static int history_pos;
@@ -293,17 +317,95 @@ static void DrawPpuFrameWithPerf() {
   } else {
     ZeldaDrawPpuFrame(pixel_buffer, pitch, g_ppu_render_flags);
   }
-  if (g_display_perf)
-    RenderNumber(pixel_buffer + pitch * render_scale, pitch, g_curr_fps, render_scale == 4);
-  // Pausa scurita: funziona con qualunque metodo di output. The darkening is
-  // done in HdMenu_Draw (Host_PauseDimmed), after the HUD and the texts and
-  // before the options menu
-  HdView_BeginUi(pixel_buffer, pitch);
-  // with the GBA view the menus are a picture of their own, drawn over it
+}
+
+// Options menu open: the game under it is stopped, so its picture (HUD and
+// texts too, darkened and blurred) is kept, and until something changes it only
+// the menu is drawn, over it. Before, at every draw PPU, lights, water and
+// blurs made the same picture again: zoomed out the menu went at 18 frames a
+// second. Not with the sharp Triforce, which is made with the menu over it
+static struct {
+  uint32 *pixels;
+  size_t cap;
+  int w, h;
+  float zoom;  // HdZoom_Rows it was drawn with
+  bool ok;
+} g_still;
+
+static void StillPicture_Keep(const uint8 *pixels, int pitch, int w, int h) {
+  g_still.ok = false;
+  if (!HdMenu_UnderStill() || HdTri_Shown())
+    return;
+  size_t n = (size_t)w * h;
+  if (n > g_still.cap) {
+    free(g_still.pixels);
+    g_still.pixels = (uint32 *)malloc(n * 4);
+    g_still.cap = g_still.pixels ? n : 0;
+    if (!g_still.cap)
+      return;
+  }
+  for (int y = 0; y < h; y++)
+    memcpy(g_still.pixels + (size_t)y * w, pixels + y * pitch, w * 4);
+  HdView_KeepUi();
+  g_still.w = w, g_still.h = h;
+  g_still.zoom = HdZoom_Rows();
+  g_still.ok = true;
+}
+
+// The kept picture in *pixels, which become those of the interface
+// (HdView_BeginUi); false when it has to be drawn
+static bool StillPicture_Show(uint8 **pixels, int *pitch, int w, int h) {
+  if (!g_still.ok || !HdMenu_UnderStill() || w != g_still.w || h != g_still.h || g_still.zoom != HdZoom_Rows())
+    return false;
+  for (int y = 0; y < h; y++)
+    memcpy(*pixels + y * *pitch, g_still.pixels + (size_t)y * w, w * 4);
+  HdView_ResumeUi(pixels, pitch);
+  return true;
+}
+
+static void DrawPpuFrameWithPerf() {
+  int render_scale = PpuGetCurrentRenderScale(g_zenv.ppu, g_ppu_render_flags);
+  uint8 *pixel_buffer = 0;
+  int pitch = 0;
+  // the zoom of the continuous world: a picture larger than the game's frame
+  static uint64 last_draw;
+  uint64 draw_now = SDL_GetPerformanceCounter();
+  double since = last_draw ? (double)(draw_now - last_draw) / SDL_GetPerformanceFrequency() : 0;
+  last_draw = draw_now;
+  int pic_w, pic_h;
+  HdZoom_BeforeDraw(since, g_snes_width, g_snes_height, &pic_w, &pic_h);
+
+  pic_w *= render_scale, pic_h *= render_scale;
+  g_renderer_funcs.BeginDraw(pic_w, pic_h, &pixel_buffer, &pitch);
   int tri_pitch = pitch;
-  const uint8 *tri_frame = HdView_Active() ? HdView_Scene(&tri_pitch) : pixel_buffer;
-  HdTri_BeforeMenu(tri_frame, tri_pitch);  // the sharp Triforce stays under it
+  const uint8 *tri_frame = pixel_buffer;
+  if (!StillPicture_Show(&pixel_buffer, &pitch, pic_w, pic_h)) {
+    uint8 *picture = pixel_buffer;
+    int picture_pitch = pitch;
+    DrawGamePicture(pixel_buffer, pitch);
+    // Pausa scurita: funziona con qualunque metodo di output. The darkening is
+    // done in HdMenu_DrawUnder (Host_PauseDimmed), after the HUD and the texts
+    // and before the options menu
+    HdView_BeginUi(&pixel_buffer, &pitch);
+    // with the GBA view the menus are a picture of their own, drawn over it
+    if (HdView_Active())
+      tri_frame = HdView_Scene(&tri_pitch);
+    HdTri_BeforeMenu(tri_frame, tri_pitch);  // the sharp Triforce stays under it
+    HdMenu_DrawUnder(pixel_buffer, pitch, g_snes_width * render_scale, g_snes_height * render_scale, render_scale);
+    StillPicture_Keep(picture, picture_pitch, pic_w, pic_h);
+  }
   HdMenu_Draw(pixel_buffer, pitch, g_snes_width * render_scale, g_snes_height * render_scale, render_scale);
+  // the frames per second over everything: HUD, texts and menus
+  if (g_display_perf) {
+    RenderNumber(pixel_buffer + pitch * render_scale, pitch, g_curr_fps, render_scale == 4);
+    // with the GBA view or the zoom solid also over a menu fading in or out
+    for (int y = 0; HdView_Active() && y < 14; y++)
+      for (int x = 0; x < 64; x++) {
+        uint32 c = ((uint32 *)(pixel_buffer + y * pitch))[x];
+        if (c == kFpsColor || c == kFpsShadow)
+          HdView_Cover(x, y, 1, 1);
+      }
+  }
   HdTri_AfterMenu(tri_frame, tri_pitch);
   HdView_EndUi(pixel_buffer, pitch);
   g_renderer_funcs.EndDraw();
@@ -326,13 +428,22 @@ static int64 g_turbo_wr;     // campioni scritti dal gioco
 static double g_turbo_rd;    // posizione di lettura della scheda audio
 static bool g_turbo_audio;
 
-// Rewind: the sound played is kept (about 95 seconds at 44.1 kHz) and while
-// rewinding it is played backwards, one sample back for each sample out, as
-// the frames go back in real time; the sound after the frame reached is
-// dropped on release. All with g_audio_mutex taken
+// Rewind: the sound of the game is kept (about 95 seconds at 44.1 kHz) with
+// the place in it of each game frame, and while rewinding it is played
+// backwards after the frames: about one sample back for each sample out, a
+// little faster or slower to stay with them (ReverseAudio_Fill). The sound
+// after the frame reached is dropped on release. In turbo the whole sound of
+// each frame is kept, not the pieces heard: before, the rewind of a few
+// seconds of turbo used up the sound of all the minute and went on silent.
+// All with g_audio_mutex taken
 enum { kHistFrames = 1 << 22 };  // stereo samples (power of 2)
 static int16 *g_hist;
-static int64 g_hist_wr, g_hist_rd;
+static int64 g_hist_wr;
+static double g_hist_rd;
+enum { kHistMarks = 4096 };  // more than the frames of the rewind (power of 2)
+static int64 g_hist_mark[kHistMarks];  // place in the sound of each game frame
+static uint32 g_hist_marks;            // the next one written
+static double g_rev_error;             // samples the sound is behind the frames, smoothed
 static bool g_audio_reverse, g_reverse_stuck;
 static int g_rev_gain = 256;  // 0-256: a short fade when the rewind stops at the oldest frame
 static int g_fade_in;         // samples still fading in after the rewind
@@ -350,13 +461,17 @@ static void History_Add(const int16 *src, int frames, int ch) {
 
 static void TurboAudio_Set(bool on);
 
+// The sample being heard: the rest of the block was not played yet
+static int64 History_Now(void) {
+  return g_hist_wr - (g_audiobuffer_end - g_audiobuffer_cur) / (g_audio_channels * (int)sizeof(int16));
+}
+
 static void ReverseAudio_Begin(void) {
   if (!g_hist || !g_audiobuffer || g_audio_reverse)
     return;
   TurboAudio_Set(false);
-  // from the sample being heard: the rest of the block was never played
-  int left = (int)(g_audiobuffer_end - g_audiobuffer_cur) / (g_audio_channels * (int)sizeof(int16));
-  g_hist_rd = g_hist_wr - left;
+  g_hist_rd = (double)History_Now();
+  g_rev_error = 0;
   g_audiobuffer_cur = g_audiobuffer_end;
   g_rev_gain = 256;
   g_audio_reverse = true;
@@ -366,27 +481,38 @@ static void ReverseAudio_End(void) {
   if (!g_audio_reverse)
     return;
   g_audio_reverse = false;
-  g_hist_wr = g_hist_rd;  // the sound after this point went with its frames
+  g_hist_wr = (int64)g_hist_rd;  // the sound after this point went with its frames
   g_fade_in = 512;        // the game's sound starts again from the frame reached
 }
 
 static void ReverseAudio_Fill(int16 *out, int frames) {
-  int ch = g_audio_channels;
-  int64 lo = g_hist_wr - kHistFrames + 1;
-  if (lo < 0)
-    lo = 0;
+  int ch = g_audio_channels, freq = g_config.audio_freq;
+  double lo = g_hist_wr > kHistFrames ? (double)(g_hist_wr - kHistFrames + 2) : 0;
+  // the frames and the sound card have their own clocks: the sound follows the
+  // place of the frame reached
+  double error = g_hist_rd - (double)g_hist_mark[(g_hist_marks - 1) & (kHistMarks - 1)];
+  if (!g_reverse_stuck && (error > freq / 2 || error < -freq / 2)) {
+    g_hist_rd -= error, g_rev_error = 0;
+    g_rev_gain = 0;  // far away (a pause of the computer): from there, fading in
+  } else {
+    g_rev_error += (error - g_rev_error) * 0.05;
+  }
+  double rate = 1.0 + g_rev_error / (freq / 2);
   int l = 0, r = 0;
   for (int i = 0; i < frames; i++) {
-    bool more = !g_reverse_stuck && g_hist_rd > lo;
+    bool more = !g_reverse_stuck && g_hist_rd > lo + rate;
     if (more && g_rev_gain < 256)
       g_rev_gain += 2;
     else if (!more && g_rev_gain > 0)
       g_rev_gain -= 2;
     if (more)
-      g_hist_rd--;
-    if (g_hist_rd >= lo && g_hist_rd < g_hist_wr) {
-      uint32 p = (uint32)g_hist_rd & (kHistFrames - 1);
-      l = g_hist[p * 2], r = g_hist[p * 2 + 1];
+      g_hist_rd -= rate;
+    int64 at = (int64)g_hist_rd;
+    if (g_hist_rd >= lo && at + 1 < g_hist_wr) {
+      uint32 p = (uint32)at & (kHistFrames - 1), q = (p + 1) & (kHistFrames - 1);
+      double f = g_hist_rd - at;
+      l = (int)(g_hist[p * 2] * (1 - f) + g_hist[q * 2] * f);
+      r = (int)(g_hist[p * 2 + 1] * (1 - f) + g_hist[q * 2 + 1] * f);
     }
     int g = g_rev_gain * OutVolume() / SDL_MIX_MAXVOLUME;
     int16 *o = out + i * ch;
@@ -423,6 +549,8 @@ static void TurboAudio_Frame(void) {
     g_turbo_ring[p * 2 + 1] = src[i * ch + (ch > 1)];
   }
   g_turbo_wr += n;
+  // for the rewind: all of it, one frame of sound for each frame of the game
+  History_Add(src, n, ch);
   // Anello pieno (gioco molto piu' veloce del massimo): si salta avanti
   if (g_turbo_wr - (int64)g_turbo_rd > kTurboRingFrames - 2 * n)
     g_turbo_rd = (double)(g_turbo_wr - kTurboRingFrames / 4);
@@ -460,7 +588,6 @@ static void TurboAudio_Fill(int16 *out, int frames) {
     for (int c = 2; c < ch; c++) o[c] = 0;
   }
   g_turbo_rd = (double)rd;
-  History_Add(out, frames, ch);  // what is heard, for the rewind
 }
 
 // After every game frame with a rewind key: the frame is kept, and the sound
@@ -469,6 +596,15 @@ static void RewindRecord(void) {
   Rewind_Record();
   if (!g_hist && g_audiobuffer)
     g_hist = (int16 *)calloc(kHistFrames * 2, sizeof(int16));
+  g_hist_mark[g_hist_marks++ & (kHistMarks - 1)] = g_audiobuffer ? History_Now() : 0;
+}
+
+// One frame back, and its place in the sound with it
+static bool RewindStep(void) {
+  if (!Rewind_Step())
+    return false;
+  g_hist_marks--;
+  return true;
 }
 
 // Esc menu open (or the game paused under it): the game's sound holds, only
@@ -604,6 +740,18 @@ static void SdlRenderer_Destroy() {
 }
 
 static void SdlRenderer_BeginDraw(int width, int height, uint8 **pixels, int *pitch) {
+  // zoomed out the picture is larger than the texture made at the start
+  int tw = 0, th = 0;
+  if (g_texture)
+    SDL_QueryTexture(g_texture, NULL, NULL, &tw, &th);
+  if (width > tw || height > th) {
+    SDL_Texture *t = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING,
+                                       IntMax(width, tw), IntMax(height, th));
+    if (t) {
+      SDL_DestroyTexture(g_texture);
+      g_texture = t;
+    }
+  }
   g_sdl_renderer_rect.w = width;
   g_sdl_renderer_rect.h = height;
   if (SDL_LockTexture(g_texture, &g_sdl_renderer_rect, (void **)pixels, pitch) != 0) {
@@ -614,14 +762,34 @@ static void SdlRenderer_BeginDraw(int width, int height, uint8 **pixels, int *pi
   g_sdl_pitch = *pitch;
 }
 
+// Premultiplied pixels over the whole window
+static void SdlDrawOver(SDL_Texture **tex, int *tw, int *th, const uint32 *pixels, int w, int h) {
+  if (!*tex || *tw != w || *th != h) {
+    if (*tex)
+      SDL_DestroyTexture(*tex);
+    *tw = w, *th = h;
+    *tex = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, w, h);
+  }
+  if (!*tex)
+    return;
+  SDL_UpdateTexture(*tex, NULL, pixels, w * 4);
+  SDL_SetTextureBlendMode(*tex, SDL_ComposeCustomBlendMode(
+      SDL_BLENDFACTOR_ONE, SDL_BLENDFACTOR_ONE_MINUS_SRC_ALPHA, SDL_BLENDOPERATION_ADD,
+      SDL_BLENDFACTOR_ONE, SDL_BLENDFACTOR_ONE_MINUS_SRC_ALPHA, SDL_BLENDOPERATION_ADD));
+  SDL_RenderCopy(g_renderer, *tex, NULL, NULL);
+}
+
 static void SdlRenderer_EndDraw() {
   // Testo nitido: si prepara il riquadro dei dialoghi ingrandito 4x
   int rx, ry, rw, rh;
   const uint32 *overlay_pixels = NULL;
   const uint32 *view_frame = HdView_Frame();
-  if (HdText_GetRect(g_sdl_renderer_rect.w, g_sdl_renderer_rect.h, &rx, &ry, &rw, &rh))
+  // as large as the interface: zoomed out the scene is larger
+  int pic_w = HdZoom_Big() ? g_snes_width : g_sdl_renderer_rect.w;
+  int pic_h = HdZoom_Big() ? g_snes_height : g_sdl_renderer_rect.h;
+  if (HdText_GetRect(pic_w, pic_h, &rx, &ry, &rw, &rh))
     overlay_pixels = view_frame ?
-        HdText_Scale4x((const uint8 *)view_frame, g_sdl_renderer_rect.w * 4, rx, ry, rw, rh) :
+        HdText_Scale4x((const uint8 *)view_frame, pic_w * 4, rx, ry, rw, rh) :
         HdText_Scale4x(g_sdl_pixels, g_sdl_pitch, rx, ry, rw, rh);
   bool hd_text = overlay_pixels != NULL;
 
@@ -636,22 +804,17 @@ static void SdlRenderer_EndDraw() {
     // GBA view: its part of the frame on the whole window, HUD and menus over it
     static SDL_Texture *ui_tex;
     static int ui_w, ui_h;
-    SDL_Rect part;
-    HdView_Rect(&part.x, &part.y, &part.w, &part.h);
+    static SDL_Texture *hud_tex;
+    static int hud_tex_w, hud_tex_h;
+    SDL_Rect part = g_sdl_renderer_rect;
+    if (!HdZoom_Big())
+      HdView_Rect(&part.x, &part.y, &part.w, &part.h);
     SDL_RenderCopy(g_renderer, g_texture, &part, NULL);
-    if (!ui_tex || ui_w != g_sdl_renderer_rect.w || ui_h != g_sdl_renderer_rect.h) {
-      if (ui_tex)
-        SDL_DestroyTexture(ui_tex);
-      ui_w = g_sdl_renderer_rect.w, ui_h = g_sdl_renderer_rect.h;
-      ui_tex = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, ui_w, ui_h);
-    }
-    if (ui_tex) {
-      SDL_UpdateTexture(ui_tex, NULL, HdView_Ui(), ui_w * 4);
-      SDL_SetTextureBlendMode(ui_tex, SDL_ComposeCustomBlendMode(
-          SDL_BLENDFACTOR_ONE, SDL_BLENDFACTOR_ONE_MINUS_SRC_ALPHA, SDL_BLENDOPERATION_ADD,
-          SDL_BLENDFACTOR_ONE, SDL_BLENDFACTOR_ONE_MINUS_SRC_ALPHA, SDL_BLENDOPERATION_ADD));
-      SDL_RenderCopy(g_renderer, ui_tex, NULL, NULL);
-    }
+    int hud_w, hud_h;
+    const uint32 *hud = HdView_Hud(&hud_w, &hud_h);
+    if (hud)
+      SdlDrawOver(&hud_tex, &hud_tex_w, &hud_tex_h, hud, hud_w, hud_h);
+    SdlDrawOver(&ui_tex, &ui_w, &ui_h, HdView_Ui(), pic_w, pic_h);
   } else {
     SDL_RenderCopy(g_renderer, g_texture, &g_sdl_renderer_rect, NULL);
   }
@@ -670,8 +833,8 @@ static void SdlRenderer_EndDraw() {
       if (g_config.ignore_aspect_ratio) {
         int ow, oh;
         SDL_GetRendererOutputSize(g_renderer, &ow, &oh);
-        dst.x = rx * ow / g_sdl_renderer_rect.w, dst.w = rw * ow / g_sdl_renderer_rect.w;
-        dst.y = ry * oh / g_sdl_renderer_rect.h, dst.h = rh * oh / g_sdl_renderer_rect.h;
+        dst.x = rx * ow / pic_w, dst.w = rw * ow / pic_w;
+        dst.y = ry * oh / pic_h, dst.h = rh * oh / pic_h;
       }
       SDL_RenderCopy(g_renderer, g_sdl_overlay, NULL, &dst);
     }
@@ -687,6 +850,19 @@ static const struct RendererFuncs kSdlRendererFuncs  = {
 };
 
 void OpenGLRenderer_Create(struct RendererFuncs *funcs, bool use_opengl_es);
+
+// Options menu open or pause: 60 turns of the main loop a second, with the time
+// of the drawing (and of the wait for the screen) inside each one. It was 16 ms
+// more than that, and with VSync the menu went at 30 frames a second
+static void WaitStillFrame(void) {
+  static uint64 next;
+  uint64 freq = SDL_GetPerformanceFrequency(), now = SDL_GetPerformanceCounter();
+  next += freq / 60;
+  if (now > next + freq / 60)
+    next = now;  // the first one, or late: nothing to make up for
+  else if (now < next)
+    SDL_Delay((uint32)((next - now) * 1000 / freq));
+}
 
 #undef main
 int main(int argc, char** argv) {
@@ -904,7 +1080,7 @@ int main(int argc, char** argv) {
       DrawPpuFrameWithPerf();
       // closed during the pause: the paused frame (dimmed) is drawn again
       g_pause_redraw = true;
-      SDL_Delay(16);
+      WaitStillFrame();
       continue;
     }
 
@@ -914,26 +1090,37 @@ int main(int argc, char** argv) {
         g_pause_redraw = false;
         DrawPpuFrameWithPerf();
       }
-      SDL_Delay(16);
+      WaitStillFrame();
       continue;
     }
 
     // Rewind held: one game frame back for each frame shown, 60 per second
     // (at the oldest frame kept the game stays still); released, the music
     // goes on from there and the game runs as usual
+    // When drawing takes longer than a frame, more than one goes back for each
+    // drawn: before, the rewind slowed down and its sound with it
+    static uint64 rewind_next;  // when the next frame back is due
     if (rewinding) {
-      uint64 start = SDL_GetPerformanceCounter();
-      SDL_LockMutex(g_audio_mutex);
-      ReverseAudio_Begin();  // the sound goes backwards with the game
-      g_reverse_stuck = !Rewind_Step();
-      SDL_UnlockMutex(g_audio_mutex);
+      uint64 freq = SDL_GetPerformanceFrequency(), now = SDL_GetPerformanceCounter();
+      if (rewind_next == 0 || now > rewind_next + freq / 4)
+        rewind_next = now;
+      int steps = 0;
+      do {
+        SDL_LockMutex(g_audio_mutex);
+        ReverseAudio_Begin();  // the sound goes backwards with the game
+        g_reverse_stuck = !RewindStep();
+        SDL_UnlockMutex(g_audio_mutex);
+        rewind_next += freq / 60;
+        now = SDL_GetPerformanceCounter();
+      } while (++steps < 3 && now > rewind_next);
       DrawPpuFrameWithPerf();
-      double spent = (SDL_GetPerformanceCounter() - start) / (double)SDL_GetPerformanceFrequency();
-      if (spent < 1.0 / 60)
-        SDL_Delay((uint32)((1.0 / 60 - spent) * 1000.0));
+      now = SDL_GetPerformanceCounter();
+      if (now < rewind_next)
+        SDL_Delay((uint32)((rewind_next - now) * 1000 / freq));
       lastTick = SDL_GetTicks();
       continue;
     }
+    rewind_next = 0;
     SDL_LockMutex(g_audio_mutex);
     ReverseAudio_End();
     Rewind_End();
@@ -973,7 +1160,7 @@ int main(int argc, char** argv) {
           ZeldaRunFrame(hr_inputs);
           if (RewindBound())
             RewindRecord();
-          HdMenu_AfterFrame();
+          HdMenu_AfterFrame(true);
           SDL_UnlockMutex(g_audio_mutex);
           frameCtr++;
         }
@@ -1015,7 +1202,7 @@ int main(int argc, char** argv) {
         ZeldaRunFrame(hr_inputs);
         if (RewindBound())
           RewindRecord();
-        HdMenu_AfterFrame();
+        HdMenu_AfterFrame(true);
         SDL_UnlockMutex(g_audio_mutex);
         frameCtr++;
         acc -= kFramePeriod;
@@ -1046,12 +1233,16 @@ int main(int argc, char** argv) {
     if (RewindBound())
       RewindRecord();
     TurboAudio_Frame();
-    HdMenu_AfterFrame();
+    HdMenu_AfterFrame(!TurboSkipsDraw(is_replay, frameCtr + 1));
     SDL_UnlockMutex(g_audio_mutex);
 
     frameCtr++;
 
-    if ((g_turbo ^ (is_replay & g_replay_turbo)) && (frameCtr & (g_turbo ? 0xf : 0x7f)) != 0) {
+    if (TurboSkipsDraw(is_replay, frameCtr)) {
+      continue;
+    }
+    if (ZoomSkipsDraw()) {
+      lastTick += 17;
       continue;
     }
 
@@ -1153,12 +1344,14 @@ static void RenderNumber(uint8 *dst, size_t pitch, int n, bool big) {
   int i;
   sprintf(buf, "%d", n);
   for (s = buf, i = 2 * 4; *s; s++, i += 8 * 4)
-    RenderDigit(dst + ((pitch + i + 4) << big), pitch, *s - '0', 0x404040, big);
+    RenderDigit(dst + ((pitch + i + 4) << big), pitch, *s - '0', kFpsShadow, big);
   for (s = buf, i = 2 * 4; *s; s++, i += 8 * 4)
-    RenderDigit(dst + (i << big), pitch, *s - '0', 0xffffff, big);
+    RenderDigit(dst + (i << big), pitch, *s - '0', kFpsColor, big);
 }
 
 static void HandleCommand_Locked(uint32 j, bool pressed);
+
+static uint8 g_zoom_held;  // keys of the zoom held, one bit for each
 
 static void HandleCommand(uint32 j, bool pressed) {
   if (j <= kKeys_Controls_Last) {
@@ -1175,6 +1368,13 @@ static void HandleCommand(uint32 j, bool pressed) {
 
   if (j == kKeys_Turbo) {
     g_turbo = pressed;
+    return;
+  }
+  if (j >= kKeys_ZoomIn && j <= kKeys_ZoomOut_Last) {  // held: hd_zoom.c
+    int bit = 1 << (j - kKeys_ZoomIn);
+    g_zoom_held = pressed ? g_zoom_held | bit : g_zoom_held & ~bit;
+    int in = (g_zoom_held & 7) != 0, out = (g_zoom_held >> 3) != 0;
+    HdZoom_Key(out - in);
     return;
   }
   if (j == kKeys_Rewind) {  // held: the main loop goes back
@@ -1269,8 +1469,21 @@ static void HandleCommand_Locked(uint32 j, bool pressed) {
   }
 }
 
+// The buttons of the pad, LT and RT included
+static bool IsGameButton(int cmd) {
+  return cmd != 0 && cmd <= kKeys_Controls_Last || cmd == kKeys_LT || cmd == kKeys_RT;
+}
+
 static void HandleInput(int keyCode, int keyMod, bool pressed) {
   int j = FindCmdForSdlKey(keyCode, keyMod);
+  // A button of the game pressed while Ctrl, Alt or Shift is held (Shift can
+  // be a button too) counts as the plain key, unless the combination has a
+  // command of its own
+  if (j == 0 && pressed && (keyMod & (KMOD_CTRL | KMOD_ALT | KMOD_SHIFT))) {
+    int k = FindCmdForSdlKey(keyCode, 0);
+    if (IsGameButton(k))
+      j = k;
+  }
   if (j != 0)
     HandleCommand(j, pressed);
   // Un tasto di gioco lasciato mentre si tiene Ctrl, Alt o Maiusc (per
@@ -1279,7 +1492,8 @@ static void HandleInput(int keyCode, int keyMod, bool pressed) {
   // camminare da solo. Al rilascio il tasto senza modificatori si lascia sempre.
   if (!pressed && (keyMod & (KMOD_CTRL | KMOD_ALT | KMOD_SHIFT))) {
     int k = FindCmdForSdlKey(keyCode, 0);
-    if (k != 0 && k != j && k <= kKeys_Controls_Last)
+    if (k != j && (IsGameButton(k) || k == kKeys_Turbo || k == kKeys_Rewind ||
+                   (k >= kKeys_ZoomIn && k <= kKeys_ZoomOut_Last)))
       HandleCommand(k, false);
   }
 }
@@ -1343,13 +1557,16 @@ static int PadFamily(SDL_GameController *c) {
 
 static void NotePadUsed(SDL_JoystickID id) {
   SDL_GameController *c = SDL_GameControllerFromInstanceID(id);
-  if (c)
-    g_pad_family = PadFamily(c);
+  int family = c ? PadFamily(c) : g_pad_family;
+  if (family != g_pad_family)
+    HdMenu_UnderChanged();  // the names of the buttons in the item menu
+  g_pad_family = family;
 }
 
 // A modern pad has the LT and RT triggers in its SDL mapping; a pad shaped like
 // the SNES one has only L and R, so its options for LT and RT stay off
 static void UpdatePadConnected(void) {
+  HdMenu_UnderChanged();
   g_pad_connected = g_pad_triggers = false;
   for (int i = 0; i < SDL_NumJoysticks(); i++) {
     if (!SDL_IsGameController(i))
@@ -1725,7 +1942,8 @@ void Host_SetAudioOutput(bool on, int freq, int samples, int channels) {
   free(g_audiobuffer);
   g_audiobuffer = malloc(g_frames_per_block * have.channels * sizeof(int16));
   g_audiobuffer_cur = g_audiobuffer_end = g_audiobuffer;
-  g_hist_wr = g_hist_rd = 0;
+  g_hist_wr = 0, g_hist_rd = 0;
+  memset(g_hist_mark, 0, sizeof(g_hist_mark));
   g_turbo_wr = 0, g_turbo_rd = 0;
   SDL_UnlockMutex(g_audio_mutex);
   SDL_PauseAudioDevice(device, 1);
@@ -1822,7 +2040,10 @@ void Host_SetShader(const char *path) {
 void Host_ClearInputs() {
   g_input1_state = 0;
   g_gamepad_buttons = 0;
-  g_rewind_held = false;  // released while the menu took the keys
+  // released while the menu took the keys
+  g_rewind_held = false;
+  g_zoom_held = 0;
+  HdZoom_Key(0);
 }
 
 bool Host_PauseDimmed() {

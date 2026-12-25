@@ -234,28 +234,31 @@ static int ComputeAction(void) {
 // Azione mostrata: calcolata una volta per frame di gioco, cambia solo dopo
 // che la nuova azione e' rimasta uguale per alcuni frame (niente lampeggi
 // quando il controllo alterna per un attimo fra due risultati)
+static struct {
+  uint8 frame;
+  int shown, candidate, count;
+} g_action = { 0xff, kAction_None, kAction_None, 0 };
+
 static int StableAction(void) {
-  static uint8 last_frame = 0xff;
-  static int shown = kAction_None, candidate = kAction_None, count;
-  int steps = HdFx_GameSteps(&last_frame);  // (turbo: several game frames)
+  int steps = HdFx_GameSteps(&g_action.frame);  // (turbo: several game frames)
   if (!steps)
-    return shown;
+    return g_action.shown;
   // Solo con Link nel normale controllo: durante transizioni fra schermate,
   // caricamenti e scene la scritta resta quella di prima
   if (submodule_index != 0) {
-    candidate = shown, count = 0;
-    return shown;
+    g_action.candidate = g_action.shown, g_action.count = 0;
+    return g_action.shown;
   }
   int a = ComputeAction();
-  if (a == shown) {
-    candidate = a, count = 0;
-  } else if (a == candidate) {
-    if ((count += steps) >= 6)
-      shown = a, count = 0;
+  if (a == g_action.shown) {
+    g_action.candidate = a, g_action.count = 0;
+  } else if (a == g_action.candidate) {
+    if ((g_action.count += steps) >= 6)
+      g_action.shown = a, g_action.count = 0;
   } else {
-    candidate = a, count = 1;
+    g_action.candidate = a, g_action.count = 1;
   }
-  return shown;
+  return g_action.shown;
 }
 
 static const char *ActionLabel(int a) {
@@ -903,15 +906,16 @@ static int HudBrightness(Ppu *ppu) {
   return ppu->forcedBlank ? 0 : ppu->brightness;
 }
 
+static bool g_magic_seen;
+
 static void HudDraw(uint8 *pixels, int pitch, int width, int height, int scale) {
   // A new game starts with no magic: the bar shows from the first magic
   // (a jar or a refill) and then stays, also empty; back to the title or the
   // file select it waits again
-  static bool magic_seen;
   if (main_module_index < 5)
-    magic_seen = false;
+    g_magic_seen = false;
   if (link_magic_power || link_magic_filler)
-    magic_seen = true;
+    g_magic_seen = true;
   bool in_dialog = false, in_menu = InItemMenu();
   if (!ModernHudOn() || (!in_menu && !HudContext(&in_dialog)))
     return;
@@ -962,7 +966,7 @@ static void HudDraw(uint8 *pixels, int pitch, int width, int height, int scale) 
 
   // --- Magia: barra alta 8, larga quanto 10 cuori con la magia potenziata
   // e la meta' con quella normale
-  if (magic_seen) {
+  if (g_magic_seen) {
     // il verde comincia e finisce sui bordi dei cuori (10 cuori = 79 px:
     // 8 per cuore, l'ultimo largo 7); il contorno sporge di 2 px per lato
     int iw = link_magic_consumption >= 1 ? 79 : 40;
@@ -1840,6 +1844,9 @@ static const uint8 kEsModern[][2] = {
   { 96, 112 },  // inverted exclamation mark
   { 97, 111 },  // inverted question mark
   { 98, 110 },  // N tilde
+  { 99, 23 },   // X, w and hyphen added to the font (AddUsGlyphs, zelda_rtl.c)
+  { 100, 48 },
+  { 101, 64 },
 };
 
 // The Spanish dialogue font is loaded (language "es", in the assets)
@@ -2154,4 +2161,18 @@ void HdText_Draw(uint8 *pixels, int pitch, int width, int height, int scale) {
           }
   }
   g_hud_bri = bri;
+}
+
+// Rewind only (zelda_rtl.c Rewind_FrameIO): the letters of the modern text coming out
+void HdHud_RewindIO(SaveLoadFunc *func, void *ctx) {
+#define F(v) func(ctx, &v, sizeof(v));
+  F(g_mt_reveal) F(g_mt_story) F(g_talk_frame)
+#undef F
+}
+
+// Rewind only (zelda_rtl.c Rewind_DrawIO): the action shown, the magic bar
+void HdHud_RewindDrawIO(SaveLoadFunc *func, void *ctx) {
+#define F(v) func(ctx, &v, sizeof(v));
+  F(g_action) F(g_magic_seen)
+#undef F
 }

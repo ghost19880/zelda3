@@ -27,6 +27,7 @@
 #include "hd_hud.h"
 #include "hd_trans.h"
 #include "hd_world.h"
+#include "hd_zoom.h"
 
 enum {
   // Link's point from the middle of the view outdoors (on the GBA 111 and 68
@@ -64,6 +65,12 @@ static struct {
   int fade;               // opacity of the menu drawn (HdView_UiFade), 256 = full
   size_t cap;
   uint32 *bg3, *scene, *base, *pic, *ui, *crop;
+  uint32 *kept_base, *kept_pic;  // HdView_KeepUi
+  // zoomed out: the interface's picture and, with a part shown, the HUD's
+  bool zoom, big;
+  uint8 *frame_px;        // big: the picture, not copied into scene
+  int frame_pitch;
+  uint32 *hud, *hud_base;
 } g_v;
 
 bool HdView_Active(void) {
@@ -71,6 +78,8 @@ bool HdView_Active(void) {
 }
 
 static bool Wanted(Ppu *ppu) {
+  if (HdZoom_On())
+    return true;
   if (!g_config.view_w || ppu->extraLeftRight == 0 || ppu->mode == 7 || HdFx_EndingScene() ||
       !(ppu->renderFlags & kPpuRenderFlags_NewRenderer))
     return false;
@@ -82,7 +91,8 @@ static bool Wanted(Ppu *ppu) {
 static bool Grow(int n) {
   if (g_v.cap >= (size_t)n)
     return true;
-  uint32 **bufs[] = { &g_v.bg3, &g_v.scene, &g_v.base, &g_v.pic, &g_v.ui, &g_v.crop };
+  uint32 **bufs[] = { &g_v.bg3, &g_v.scene, &g_v.base, &g_v.pic, &g_v.ui, &g_v.crop, &g_v.hud, &g_v.hud_base,
+                      &g_v.kept_base, &g_v.kept_pic };
   g_v.cap = 0;
   for (int i = 0; i < countof(bufs); i++) {
     free(*bufs[i]);
@@ -233,6 +243,10 @@ static void PassageStep(int *t, const int *cam, const int *room_for, bool fixed_
 // Where the view is in this game frame, as the GBA has it
 static void Target(int *t) {
   int w = g_config.view_w, h = g_config.view_h;
+  if (!w) {  // the whole frame (zoomed out)
+    t[0] = t[1] = 0;
+    return;
+  }
   // Fall into a hole outdoors (module 17): the game has already put Link above
   // the place where he lands in the room, while the area darkens. The view
   // went up with him just before the change of scene
@@ -275,6 +289,7 @@ void HdView_BeforeRender(Ppu *ppu, int width, int height) {
     return;
   }
   g_v.fw = width, g_v.fh = height;
+  g_v.zoom = HdZoom_On(), g_v.big = HdZoom_Big();
   memset(g_v.bg3, 0, width * height * sizeof(uint32));
   ppu->bg3Out = (uint8 *)g_v.bg3;
   ppu->bg3OutOwner = ppu;
@@ -301,6 +316,10 @@ void HdView_BeforeRender(Ppu *ppu, int width, int height) {
   // the frame kept when it opened (HdInv_MapBackdrop): same part of it
   if (was && main_module_index == 14 && submodule_index == 3)
     return;
+  if (!g_config.view_w) {
+    g_v.x = g_v.y = 0, g_v.w = width, g_v.h = height;
+    return;
+  }
 
   // Between two game frames it moves with the scenery, rounded as it is
   // (ApplyRenderBias), so that Link stays still
@@ -313,6 +332,13 @@ void HdView_BeforeRender(Ppu *ppu, int width, int height) {
   }
   float o = HdFx_Smooth(0, kOpenFrames, (float)g_v.open);
   int vw = g_config.view_w, vh = g_config.view_h;
+  if (g_v.zoom && !g_v.big) {  // still inside the frame: a larger part of it
+    int h = IntMin((int)(HdZoom_Rows() + 0.5f), height), w = IntMin((h * vw + vh / 2) / vh, width);
+    g_v.w = w, g_v.h = h;
+    g_v.x = Clamp(pos[0] - org[0] + (vw - w) / 2, 0, width - w);
+    g_v.y = Clamp(pos[1] - org[1] + (vh - h) / 2, 0, height - h);
+    return;
+  }
   g_v.w = vw + (int)((width - vw) * o + 0.5f);
   g_v.h = vh + (int)((height - vh) * o + 0.5f);
   g_v.x = Clamp((int)(Clamp(pos[0] - org[0], 0, width - vw) * (1 - o) + 0.5f), 0, width - g_v.w);
@@ -335,6 +361,13 @@ void HdView_AfterRender(Ppu *ppu, int bri) {
 static void ToScene(int *x, int *y) {
   if (!g_v.on)
     return;
+  if (g_v.big) {
+    int w, h;
+    HdZoom_Size(&w, &h);
+    *x = (*x * 2 + 1) * w / (2 * g_v.fw);
+    *y = (*y * 2 + 1) * h / (2 * g_v.fh);
+    return;
+  }
   *x = g_v.x + (*x * 2 + 1) * g_v.w / (2 * g_v.fw);
   *y = g_v.y + (*y * 2 + 1) * g_v.h / (2 * g_v.fh);
 }
@@ -344,8 +377,20 @@ void HdView_Rect(int *x, int *y, int *w, int *h) {
 }
 
 uint8 *HdView_Scene(int *pitch) {
-  *pitch = g_v.fw * 4;
-  return (uint8 *)g_v.scene;
+  *pitch = g_v.big ? g_v.frame_pitch : g_v.fw * 4;
+  return g_v.big ? g_v.frame_px : (uint8 *)g_v.scene;
+}
+
+void HdView_SceneSize(int *w, int *h) {
+  *w = g_v.fw, *h = g_v.fh;
+  if (g_v.big)
+    HdZoom_Size(w, h);
+}
+
+static uint32 ScenePixel(int x, int y) {
+  int pitch;
+  const uint8 *p = HdView_Scene(&pitch);
+  return HdFx_VeilPixel(((const uint32 *)(p + y * pitch))[x], x, y);
 }
 
 uint8 *HdView_Base(int *pitch) {
@@ -361,8 +406,10 @@ static uint32 HudShade(uint32 c, int x, int y, bool iris) {
   return HdFx_DimRgb(c, g_v.bri);
 }
 
-// The HUD in the part shown of the frame, its pixels as large as the game's
-static void DrawHud(Ppu *ppu, bool iris) {
+// The HUD on out (part_w x part_h pixels, pitch in pixels), its pixels as
+// large as the game's: the part shown of the frame or, zoomed out, a picture
+// of its own
+static void DrawHud(Ppu *ppu, bool iris, uint32 *out, int out_pitch, int part_w, int part_h) {
   // rows of the map: the HUD goes down with the START menu, in proportion
   int top = kNoHud;
   for (int y = 0; y < g_v.fh; y++)
@@ -375,45 +422,119 @@ static void DrawHud(Ppu *ppu, bool iris) {
   for (int y = 0; top != kNoHud && y < g_v.fh; y++) {
     if (ppu->bg3OutHudTop[y] == kNoHud)
       continue;
-    int dy = y - top + top * g_v.h / g_v.fh;
-    if ((unsigned)dy >= (unsigned)g_v.h)
+    int dy = y - top + top * part_h / g_v.fh;
+    if ((unsigned)dy >= (unsigned)part_h)
       continue;
     const uint32 *src = g_v.bg3 + y * g_v.fw + (g_v.fw - w) / 2;
-    uint32 *dst = g_v.scene + (g_v.y + dy) * g_v.fw + g_v.x;
+    uint32 *dst = out + dy * out_pitch;
     for (int x = 0; x < w; x++) {
-      int dx = x < right ? x : x + g_v.w - w;
+      int dx = x < right ? x : x + part_w - w;
       if (src[x] >> 24 == kPpuLayerHud)
         dst[dx] = HudShade(src[x], g_v.x + dx, g_v.y + dy, iris);
     }
   }
-  HdHud_Draw((uint8 *)(g_v.scene + g_v.y * g_v.fw + g_v.x), g_v.fw * 4, g_v.w, g_v.h, 1);
+  HdHud_Draw((uint8 *)out, out_pitch * 4, part_w, part_h, 1);
 }
 
-void HdView_BeginUi(uint8 *pixels, int pitch) {
+// Zoomed out with a part of the frame shown: the HUD over the window's picture
+// at the usual size of the part, then only what it drew
+static void DrawHudApart(bool iris) {
+  int w = g_config.view_w, h = g_config.view_h, sw, sh, ox = g_v.x, oy = g_v.y;
+  HdView_SceneSize(&sw, &sh);
+  if (g_v.big)
+    ox = oy = 0;
+  else
+    sw = g_v.w, sh = g_v.h;
+  for (int y = 0; y < h; y++)
+    for (int x = 0; x < w; x++)
+      g_v.hud_base[y * w + x] = g_v.hud[y * w + x] =
+          ScenePixel(ox + (x * 2 + 1) * sw / (2 * w), oy + (y * 2 + 1) * sh / (2 * h));
+  DrawHud(g_zenv.ppu, iris, g_v.hud, w, w, h);
+  for (int i = 0; i < w * h; i++)
+    g_v.hud[i] = (g_v.hud[i] ^ g_v.hud_base[i]) & 0xffffff ? g_v.hud[i] | 0xff000000 : 0;
+}
+
+void HdView_DimHud(int keep) {
+  int w, h;
+  if (keep >= 256 || !HdView_Hud(&w, &h))
+    return;
+  for (int i = 0; i < w * h; i++) {
+    uint32 c = g_v.hud[i];
+    if (c)
+      g_v.hud[i] = (c & 0xff000000) | ((c >> 16 & 255) * keep >> 8) << 16 |
+                   ((c >> 8 & 255) * keep >> 8) << 8 | ((c & 255) * keep >> 8);
+  }
+}
+
+const uint32 *HdView_Hud(int *w, int *h) {
+  *w = g_config.view_w, *h = g_config.view_h;
+  return g_v.on && g_v.zoom && g_config.view_w ? g_v.hud : NULL;
+}
+
+// Zoomed out with a larger picture the interface has one of its own
+static void ApartCanvas(uint8 **canvas, int *canvas_pitch) {
+  g_v.frame_px = *canvas, g_v.frame_pitch = *canvas_pitch;
+  *canvas = (uint8 *)g_v.pic, *canvas_pitch = g_v.fw * 4;
+}
+
+void HdView_KeepUi(void) {
   if (!g_v.on)
     return;
+  size_t n = (size_t)g_v.fw * g_v.fh * 4;
+  memcpy(g_v.kept_base, g_v.base, n);
+  if (g_v.big)
+    memcpy(g_v.kept_pic, g_v.pic, n);
+}
+
+void HdView_ResumeUi(uint8 **canvas, int *canvas_pitch) {
+  if (!g_v.on)
+    return;
+  size_t n = (size_t)g_v.fw * g_v.fh * 4;
+  memcpy(g_v.base, g_v.kept_base, n);
+  if (g_v.big) {
+    ApartCanvas(canvas, canvas_pitch);
+    memcpy(g_v.pic, g_v.kept_pic, n);
+  }
+}
+
+void HdView_BeginUi(uint8 **canvas, int *canvas_pitch) {
+  if (!g_v.on)
+    return;
+  uint8 *pixels = *canvas;
+  int pitch = *canvas_pitch;
   int fw = g_v.fw, fh = g_v.fh;
   g_v.fade = 256;
   bool iris = HdFx_IrisCovering();
-  for (int y = 0; y < fh; y++)
-    memcpy(g_v.scene + y * fw, pixels + y * pitch, fw * 4);
-  DrawHud(g_zenv.ppu, iris);
+  if (g_v.big) {
+    ApartCanvas(canvas, canvas_pitch);
+    pixels = *canvas, pitch = *canvas_pitch;
+  } else {
+    for (int y = 0; y < fh; y++)
+      memcpy(g_v.scene + y * fw, pixels + y * pitch, fw * 4);
+  }
+  bool hud_ui = g_v.zoom && !g_config.view_w;  // the HUD is laid out for the whole frame
+  if (g_v.zoom && !hud_ui)
+    DrawHudApart(iris);
+  else if (!hud_ui)
+    DrawHud(g_zenv.ppu, iris, g_v.scene + g_v.y * fw + g_v.x, fw, g_v.w, g_v.h);
   for (int y = 0; y < fh; y++) {
     uint32 *row = (uint32 *)(pixels + y * pitch), *base = g_v.base + y * fw;
     const uint32 *bg3 = g_v.bg3 + y * fw;
-    bool hud = g_zenv.ppu->bg3OutHudTop[y] != kNoHud;
+    bool hud = !hud_ui && g_zenv.ppu->bg3OutHudTop[y] != kNoHud;
     for (int x = 0; x < fw; x++) {
       int sx = x, sy = y;
       ToScene(&sx, &sy);
       // (the interface mixes with the scene as it will be shown)
-      uint32 c = HdFx_VeilPixel(g_v.scene[sy * fw + sx], sx, sy);
+      uint32 c = ScenePixel(sx, sy);
       row[x] = base[x] = c;
       if (hud || bg3[x] >> 24 != kPpuLayerHud)
         continue;
-      row[x] = HudShade(bg3[x], sx, sy, iris);
+      row[x] = HudShade(bg3[x], g_v.big ? x : sx, g_v.big ? y : sy, iris);
       base[x] = kUiPixel | (~row[x] & 0xffffff);  // always taken by HdView_EndUi
     }
   }
+  if (hud_ui)
+    HdHud_Draw(pixels, pitch, fw, fh, 1);
   HdFx_DialogGlass(pixels, pitch, fw, fh);
 }
 
@@ -427,11 +548,11 @@ static bool IsBand(uint32 old, uint32 now) {
   return true;
 }
 
-void HdView_Cover(int x, int y, int n) {
+void HdView_Cover(int x, int y, int w, int h) {
   if (!g_v.on)
     return;
-  for (int yy = IntMax(y, 0); yy < IntMin(y + n, g_v.fh); yy++)
-    for (int xx = IntMax(x, 0); xx < IntMin(x + n, g_v.fw); xx++)
+  for (int yy = IntMax(y, 0); yy < IntMin(y + h, g_v.fh); yy++)
+    for (int xx = IntMax(x, 0); xx < IntMin(x + w, g_v.fw); xx++)
       g_v.base[yy * g_v.fw + xx] |= kUiPixel;
 }
 
@@ -462,7 +583,7 @@ void HdView_EndUi(uint8 *pixels, int pitch) {
   if (!g_v.on)
     return;
   int fw = g_v.fw, fh = g_v.fh, n = fw * fh;
-  for (int y = 0; y < fh; y++)
+  for (int y = 0; y < fh && !g_v.big; y++)
     memcpy(g_v.pic + y * fw, pixels + y * pitch, fw * 4);
   uint32 band = (uint32)kHdTextBandAlpha << 24;
   for (int s = 0; s < 24; s += 8)
@@ -477,12 +598,12 @@ void HdView_EndUi(uint8 *pixels, int pitch) {
       g_v.ui[i] = !((c ^ b) & 0xffffff) ? 0 : IsBand(b, c) ? band :
                   g_v.fade < 256 ? FadedUi(c, b, g_v.fade) : c | 0xff000000;
   }
-  for (int y = 0; y < fh; y++)
+  for (int y = 0; y < fh && !g_v.big; y++)
     memcpy(pixels + y * pitch, g_v.scene + y * fw, fw * 4);
 }
 
 const uint32 *HdView_Crop(const uint8 *pixels, int pitch) {
-  if (!g_v.on)
+  if (!g_v.on || g_v.big)
     return NULL;
   for (int y = 0; y < g_v.h; y++)
     memcpy(g_v.crop + y * g_v.w, pixels + (g_v.y + y) * pitch + g_v.x * 4, g_v.w * 4);

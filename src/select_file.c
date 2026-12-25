@@ -820,7 +820,7 @@ uint8 NameFile_DialogueChar(uint16 chr) {
     return kPlain[k];
   }
   uint8 a = chr & 0xf | (chr >> 1) & 0xf0;
-  return Text_FilterPlayerNameCharacters(a);
+  return ZeldaFontCodeOfUs(Text_FilterPlayerNameCharacters(a));
 }
 
 // Character codes of the naming keyboard (kNamePlayer_Tab3): its I and l

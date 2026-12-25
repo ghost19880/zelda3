@@ -3155,3 +3155,10 @@ bool FsPalace_LinkCopyBlocks(int k) {
   static const uint8 kFacing[4] = { 4, 6, 0, 2 };
   return FsPalace_IsLinkCopy(k) && link_direction_facing == kFacing[(sprite_D[k] >> 1 & 3) ^ 3];
 }
+
+// Rewind only (zelda_rtl.c Rewind_FrameIO): Link leaving the palace, the enemies of the tag
+void FsPalace_RewindIO(SaveLoadFunc *func, void *ctx) {
+#define F(v) func(ctx, &v, sizeof(v));
+  F(s_leaving_palace) F(s_west_half_enemies_seen)
+#undef F
+}

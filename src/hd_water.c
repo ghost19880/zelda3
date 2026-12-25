@@ -11,7 +11,18 @@
 // Le luci (illuminazione dinamica, ombre morbide, buio) restano: il colore
 // nuovo si moltiplica per il rapporto fra il pixel illuminato e lo stesso
 // pixel prima delle luci (HdWater_BeforeEffects ne fa una copia).
-// I passi sui pixel girano su piu' core (hd_par.c), a strisce dell'immagine.
+// The steps that find the shore look at the whole picture in groups of pixels
+// (Group) and then only at the few they are about, on the game's thread; the
+// painting goes by pieces of the picture, on a few more (hd_par.c).
+#if (defined(_M_X64) || defined(__SSE2__)) && !defined(__TINYC__)
+#define WATER_SSE2 1  // 16 pixels at a time (Group below)
+#include <emmintrin.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
+#else
+#define WATER_SSE2 0
+#endif
 #include <math.h>
 #include <string.h>
 #include <stdlib.h>
@@ -20,6 +31,7 @@
 #include "hd_par.h"
 #include "hd_light.h"
 #include "hd_world.h"
+#include "hd_zoom.h"
 #include "tile_detect.h"
 #include "overworld.h"
 #include "hd_burn.h"
@@ -42,29 +54,137 @@ enum {
   kLayerHud = 2,
   kLayerWater = 7,
   kDistUnit = 3,          // distanze in terzi di pixel (passi 3 e 4)
-  kDistMax = 64 * 3,      // distanze oltre i 64 pixel non servono
   kBlurRadius = 7,        // media dei colori dell'acqua (toglie il disegno a righe dello SNES)
   kMaxMist = 320,
-  kSumCh = 3,             // canali della media (g_sum), vedi BlurRows
 };
 
+// Groups of pixels for the steps that look at the whole picture, one byte per
+// pixel: 16 at a time with SSE2 (every 64-bit PC), 8 in an integer elsewhere
+// (TCC, ARM). A test gives a mask, GroupBits a bit per pixel
+#if WATER_SSE2
+enum { kGroup = 16 };
+typedef __m128i Group;
+static inline Group GroupLoad(const uint8 *p) { return _mm_loadu_si128((const __m128i *)p); }
+static inline void GroupStore(uint8 *p, Group a) { _mm_storeu_si128((__m128i *)p, a); }
+static inline Group GroupOf(int v) { return _mm_set1_epi8((char)v); }
+static inline Group GroupIs(const uint8 *p, int v) { return _mm_cmpeq_epi8(GroupLoad(p), _mm_set1_epi8((char)v)); }
+static inline Group GroupAtLeast(const uint8 *p, int v) {
+  Group a = GroupLoad(p);
+  return _mm_cmpeq_epi8(_mm_max_epu8(a, _mm_set1_epi8((char)v)), a);
+}
+static inline Group GroupAnd(Group a, Group b) { return _mm_and_si128(a, b); }
+static inline Group GroupOr(Group a, Group b) { return _mm_or_si128(a, b); }
+static inline Group GroupAndNot(Group a, Group b) { return _mm_andnot_si128(b, a); }  // a and not b
+// any of these bits
+static inline Group GroupHas(const uint8 *p, int bits) {
+  Group none = _mm_cmpeq_epi8(_mm_and_si128(GroupLoad(p), _mm_set1_epi8((char)bits)), _mm_setzero_si128());
+  return _mm_andnot_si128(none, _mm_set1_epi8(-1));
+}
+// sprite layers (4 and 6) of colours 0xLLRRGGBB
+static inline Group GroupSpriteLayer(const uint32 *p) {
+#define LAYERS(n) _mm_srli_epi32(_mm_loadu_si128((const __m128i *)(p + n)), 24)
+  Group a = _mm_packs_epi32(LAYERS(0), LAYERS(4)), b = _mm_packs_epi32(LAYERS(8), LAYERS(12));
+#undef LAYERS
+  return _mm_cmpeq_epi8(_mm_and_si128(_mm_packus_epi16(a, b), _mm_set1_epi8((char)0xfd)), _mm_set1_epi8(4));
+}
+// a bit per pixel
+static inline unsigned GroupBits(Group a) { return (unsigned)_mm_movemask_epi8(a); }
+static inline int LowestBit(unsigned m) {
+#ifdef _MSC_VER
+  unsigned long i;
+  _BitScanForward(&i, m);
+  return (int)i;
+#else
+  return __builtin_ctz(m);
+#endif
+}
+#else
+enum { kGroup = 8 };
+// (a mask has only the top bit of each byte)
+typedef uint64 Group;
+#define EACH_BYTE(v) ((uint64)(v) * 0x0101010101010101ull)
+#define TOP_BITS 0x8080808080808080ull
+static inline Group GroupLoad(const uint8 *p) { return *(const uint64 *)p; }
+// top bit of the bytes that are not 0
+#define NOT_ZERO(t) ((((t) & ~TOP_BITS) + ~TOP_BITS | (t)) & TOP_BITS)
+static inline Group GroupIs(const uint8 *p, int v) {
+  uint64 t = *(const uint64 *)p ^ EACH_BYTE(v);
+  return NOT_ZERO(t) ^ TOP_BITS;
+}
+static inline Group GroupAtLeast(const uint8 *p, int v) {
+  uint64 a = *(const uint64 *)p, b = EACH_BYTE(v), low = (a | TOP_BITS) - (b & ~TOP_BITS);
+  return ((a & ~b) | (~(a ^ b) & low)) & TOP_BITS;
+}
+static inline Group GroupHas(const uint8 *p, int bits) {
+  uint64 t = *(const uint64 *)p & EACH_BYTE(bits);
+  return NOT_ZERO(t);
+}
+#define GroupAnd(a, b) ((a) & (b))
+#define GroupOr(a, b) ((a) | (b))
+#define GroupAndNot(a, b) ((a) & ~(b))
+static inline Group GroupSpriteLayer(const uint32 *p) {
+  const uint64 *q = (const uint64 *)p;
+  uint64 m = 0;
+  for (int k = 0; k < 4; k++) {
+    uint64 t = (q[k] >> 24 & 0x000000fd000000fdull) ^ 0x0000000400000004ull;
+    t = (0x0000010000000100ull - t) & 0x0000010000000100ull;  // where it is 0
+    if (t)
+      m |= ((t >> 1 & 0x80) | (t >> 25 & 0x8000)) << k * 16;
+  }
+  return m;
+}
+static inline unsigned GroupBits(Group a) { return (unsigned)((a >> 7) * 0x0102040810204080ull >> 56); }
+static inline int LowestBit(unsigned m) {
+  static const uint8 kLowest[16] = { 0, 0, 1, 0, 2, 0, 1, 0, 3, 0, 1, 0, 2, 0, 1, 0 };
+  return m & 15 ? kLowest[m & 15] : 4 + kLowest[m >> 4];
+}
+#endif
+
+static inline float FloatMin(float a, float b) {
+  return a < b ? a : b;
+}
+static inline float FloatMax(float a, float b) {
+  return a > b ? a : b;
+}
+
+// Threads worth waking up for a job on n pixels, besides the game's own: it
+// costs too. TCC does no optimisation, each pixel takes much longer there
+#ifdef __TINYC__
+enum { kPixelsPerThread = 5000 };
+#else
+enum { kPixelsPerThread = 20000 };
+#endif
+
+// The pictures of the steps, one value per pixel, in rows of g_stride: the
+// width in whole groups of 16 pixels plus one group of margin, and a row of
+// margin above and below. The margin is never water nor land (g_kind 0):
+// the steps look at the pixels around without checking the edges
+enum { kPixAlign = 16 };
+static int g_stride, g_rows;
 static uint32 *g_pre;     // l'immagine prima di ombre e luci
 static bool g_pre_valid;
-static uint16 *g_dist;
 // Che cosa e' ogni pixel: 0 altro, 1 acqua, 2 cascata, 3 riva (terreno), 6 sprite
 // sopra la cascata o il getto (non la interrompono), 7 sprite sopra l'acqua
 // (acqua per i calcoli, ma lo sprite non si ridipinge). Valori di passaggio
-// dentro i singoli passi: 4, 5 e 9 (segni da riempire o da scartare)
+// dentro i singoli passi: 4 e 5 (segni da riempire o da scartare)
 static uint8 *g_kind;
 static uint8 *g_depth;    // 0 = non si sa, 1 = acqua alta (0x08), 2 = acqua bassa (0x09)
-static uint8 *g_fixed;    // 1 = onda animata dello SNES: acqua in ogni fase (AnimWaterPixel)
+static uint8 *g_fixed;    // 1 = onda animata dello SNES: acqua in ogni fase (g_anim_var)
 static uint8 *g_spr;      // 1 = pixel di uno sprite: un buco per l'acqua (FillSpriteHoles)
                           // 2 = a place name of the ending: kept, but water and shore come
                           // from the real background under it, not from the nearest pixel
-static int32 *g_spr_src;  // nearest real pixel of each sprite pixel (FillSpriteRows)
-static uint32 *g_sum;    // somme per la media, impacchettate (vedi BlurRows)
-static uint32 *g_sum2;
+static uint8 *g_near;     // g_near_cap - distance (ComputeDistance); steps done in the
+                          // steps that go from pixel to pixel (GrowShore, GrowBluishWater)
+static int g_near_cap;
+static uint8 *g_look;     // what its colour looks like (MarkColors)
+static uint32 *g_queue;   // lists of pixels, two values per pixel of the picture
+static uint8 *g_buf;      // all of them, one after the other
 static int g_buf_cap;
+
+// Distance of pixel i, in thirds of pixel, up to g_near_cap
+static inline int DistAt(int i) {
+  return g_near_cap - g_near[i];
+}
 
 static uint8 g_flood[4096];
 static int g_flood_room = -1;
@@ -130,6 +250,16 @@ static void BuildEndingAttrCache(void) {
   memcpy(g_ram, save, sizeof(g_ram));
 }
 
+// Every game frame, also the ones not drawn (turbo): the table of the still
+// room, for when it is the one being left
+void HdWater_KeepAttrs(void) {
+  int st = overworld_map_state;
+  if (main_module_index == 7 && submodule_index == 0 && (st == 0 || st == 5)) {
+    memcpy(g_attr_prev, dung_bg2_attr_table, sizeof(g_attr_prev));
+    g_attr_prev_room = dungeon_room_index;
+  }
+}
+
 void HdWater_PrepareAttrs(void) {
   g_attr_cached = false;
   // Ending rooms (HdFx_EndingScene: Sanctuary, fairy fountain, smithy): the
@@ -152,11 +282,8 @@ void HdWater_PrepareAttrs(void) {
   if (main_module_index != 7)
     return;
   int st = overworld_map_state;
-  if (submodule_index == 0 && (st == 0 || st == 5)) {
-    memcpy(g_attr_prev, dung_bg2_attr_table, sizeof(g_attr_prev));
-    g_attr_prev_room = dungeon_room_index;
-    return;
-  }
+  if (submodule_index == 0 && (st == 0 || st == 5))
+    return;  // (kept by HdWater_KeepAttrs)
   // (nella fase 0 la tabella e' gia' giusta: dopo lo specchio la stanza e'
   // caricata tutta, con l'acqua della chiusa che le caselle non hanno)
   if (st != 1 && st != 2)
@@ -290,33 +417,28 @@ static inline int AnimTilePixel(int ph, int tile, int row, int bit) {
 }
 
 static bool InScene(int *mod_out) {
-  return g_config.fx_water && HdFx_InGameplay(mod_out);
+  // off as soon as the zoom makes the picture larger (hd_zoom.c): on all that
+  // water it is the slowest of the effects, and the game's own water shows
+  return g_config.fx_water && !HdZoom_Big() && HdFx_InGameplay(mod_out);
 }
 
-static bool EnsureBuffers(int n) {
-  if (n <= g_buf_cap)
+static bool EnsureBuffers(int w, int h) {
+  int stride = ((w + kPixAlign - 1) & ~(kPixAlign - 1)) + kPixAlign, n = stride * (h + 2);
+  if (stride == g_stride && h == g_rows)
     return true;
-  uint32 *pre = realloc(g_pre, n * sizeof(uint32));
-  if (pre) g_pre = pre;
-  uint16 *dist = realloc(g_dist, n * sizeof(uint16));
-  if (dist) g_dist = dist;
-  uint8 *kind = realloc(g_kind, n);
-  if (kind) g_kind = kind;
-  uint8 *depth = realloc(g_depth, n);
-  if (depth) g_depth = depth;
-  uint8 *fixed = realloc(g_fixed, n);
-  if (fixed) g_fixed = fixed;
-  uint8 *spr = realloc(g_spr, n);
-  if (spr) g_spr = spr;
-  uint32 *sum = realloc(g_sum, n * kSumCh * sizeof(uint32));
-  if (sum) g_sum = sum;
-  uint32 *sum2 = realloc(g_sum2, n * kSumCh * sizeof(uint32));
-  if (sum2) g_sum2 = sum2;
-  int32 *spr_src = realloc(g_spr_src, n * sizeof(int32));
-  if (spr_src) g_spr_src = spr_src;
-  if (!pre || !dist || !kind || !depth || !fixed || !spr || !sum || !sum2 || !spr_src)
-    return false;
-  g_buf_cap = n;
+  enum { kBytes = 4 + 2 * 4 + 6 };  // g_pre, g_queue, then the six of one byte
+  if (n > g_buf_cap) {
+    uint8 *p = realloc(g_buf, (size_t)n * kBytes);
+    if (!p)
+      return false;
+    g_buf = p, g_buf_cap = n;
+  }
+  memset(g_buf, 0, (size_t)n * kBytes);
+  g_pre = (uint32 *)g_buf + stride;
+  g_queue = (uint32 *)g_buf + n;
+  uint8 *b = g_buf + (size_t)n * 12 + stride;
+  g_kind = b, g_depth = b + n, g_fixed = b + n * 2, g_spr = b + n * 3, g_near = b + n * 4, g_look = b + n * 5;
+  g_stride = stride, g_rows = h;
   return true;
 }
 
@@ -357,10 +479,10 @@ void HdWater_AfterRender(Ppu *ppu) {
 void HdWater_BeforeEffects(uint8 *pixels, int pitch, int width, int height) {
   int mod;
   g_pre_valid = false;
-  if (!InScene(&mod) || !EnsureBuffers(width * height))
+  if (!InScene(&mod) || !EnsureBuffers(width, height))
     return;
   for (int y = 0; y < height; y++)
-    memcpy(g_pre + y * width, pixels + y * pitch, width * sizeof(uint32));
+    memcpy(g_pre + y * g_stride, pixels + y * pitch, width * sizeof(uint32));
   g_pre_valid = true;
 }
 
@@ -430,7 +552,10 @@ bool HdWater_IsFallCellAt(int wx, int wy) {
 
 // caselle esaminate anche oltre i bordi dello schermo (kCellMargin per lato):
 // un ponte si riconosce dall'acqua ai due lati, che puo' essere fuori schermo
-enum { kCellMargin = 20, kMaxCellsX = 72 + 2 * kCellMargin, kMaxCellsY = 34 + 2 * kCellMargin };
+enum { kCellMargin = 20, kScreenCellsX = 72 + 2 * kCellMargin, kScreenCellsY = 34 + 2 * kCellMargin };
+// (zoomed out, hd_zoom.c, the picture is larger: up to 1024 rows in 18:9)
+enum { kMaxCellsX = 262 + 2 * kCellMargin, kMaxCellsY = 132 + 2 * kCellMargin };
+static int g_ncx = kScreenCellsX, g_ncy = kScreenCellsY;  // cells in use (ClassifyCells)
 
 // casella (indici di g_cells e delle altre tabelle) del pixel x, y dello
 // schermo; restituisce la colonna, la riga va in *cy
@@ -467,17 +592,19 @@ static inline bool IsWaterCell(int v) {
 // (il ponte del fiume a est del castello passa su sole 7 celle d'acqua).
 // Isole (anche quelle con i bordi 0x02, lago Hylia) e sassi non sono cosi'
 enum { kBridgeMinLength = 12 };
-static uint16 g_bridge_tag[kMaxCellsY][kMaxCellsX];
+static uint32 g_bridge_tag[kMaxCellsY][kMaxCellsX];
 
 static void FindBridges(void) {
   for (int pass = 0; pass < 2; pass++) {
-    int n = pass ? kMaxCellsX : kMaxCellsY, len = pass ? kMaxCellsY : kMaxCellsX;
+    int n = pass ? g_ncx : g_ncy, len = pass ? g_ncy : g_ncx;
 #define CELL(a, i) (pass ? g_cells[i][a] : g_cells[a][i])
 #define ATTR(a, i) (pass ? g_cell_attr[i][a] : g_cell_attr[a][i])
 #define TAG(a, i) (*(pass ? &g_bridge_tag[i][a] : &g_bridge_tag[a][i]))
 #define ENT(a, i) (pass ? g_cell_entry[i][a] : g_cell_entry[a][i])
-    memset(g_bridge_tag, 0, sizeof(g_bridge_tag));
+    for (int cy = 0; cy < g_ncy; cy++)
+      memset(g_bridge_tag[cy], 0, g_ncx * sizeof(g_bridge_tag[0][0]));
     // file candidate: TAG sulla prima cella = inizio e fine della fila
+    bool found = false;
     for (int a = 0; a < n; a++) {
       for (int b = 1; b < len - 1; b++) {
         if (!IsWaterCell(CELL(a, b - 1)) || IsWaterCell(CELL(a, b)) || ATTR(a, b) != 0x02)
@@ -499,22 +626,22 @@ static void FindBridges(void) {
           while (end < e && end <= last + rail && ATTR(a, end) == 0x02)
             end++;
           if (end - b <= 16)
-            TAG(a, b) = (uint16)(end << 8 | b) + 1;
+            TAG(a, b) = ((uint32)end << 16 | b) + 1, found = true;
         }
         b = e - 1;
       }
     }
     // ponte solo dove la stessa fila (stesso inizio e stessa fine) si ripete
-    for (int a = 0; a < n; a++) {
+    for (int a = 0; a < n && found; a++) {
       for (int b = 0; b < len; b++) {
-        uint16 tag = TAG(a, b);
+        uint32 tag = TAG(a, b);
         if (!tag)
           continue;
         int lo = a, hi = a;
         while (lo > 0 && TAG(lo - 1, b) == tag) lo--;
         while (hi < n - 1 && TAG(hi + 1, b) == tag) hi++;
         // le ringhiere che continuano sulla terra (stesse caselle ai due lati)
-        int end = (tag - 1) >> 8;
+        int end = (tag - 1) >> 16;
         int16 e0 = ENT(a, b), e1 = ENT(a, end - 1);
         while (lo > 0 && e0 >= 0 && ENT(lo - 1, b) == e0 && ENT(lo - 1, end - 1) == e1)
           lo--;
@@ -551,7 +678,7 @@ bool HdWater_IsSky(int wx, int wy) {
 static bool FallBeside(int cy, int cx, int dir) {
   for (int i = 1; i <= 2; i++) {
     int x = cx + dir * i;
-    if (x >= 0 && x < kMaxCellsX && g_cells[cy][x] == kCellFall)
+    if (x >= 0 && x < g_ncx && g_cells[cy][x] == kCellFall)
       return true;
   }
   return false;
@@ -560,7 +687,7 @@ static bool FallBeside(int cy, int cx, int dir) {
 static bool LipBeside(int cy, int cx) {
   for (int i = -2; i <= 2; i++) {
     int x = cx + i;
-    if (i && x >= 0 && x < kMaxCellsX && g_cells[cy][x] == kCellFall && g_cell_lip[cy][x])
+    if (i && x >= 0 && x < g_ncx && g_cells[cy][x] == kCellFall && g_cell_lip[cy][x])
       return true;
   }
   return false;
@@ -573,8 +700,8 @@ static bool LipBeside(int cy, int cx) {
 // - i bordi diagonali accanto alla cascata: i loro pixel blu sono cascata (il
 //   resto e' roccia), con la cima se sono accanto alla cima
 static void FindFallParts(void) {
-  for (int cy = 0; cy < kMaxCellsY; cy++) {
-    for (int cx = 0; cx < kMaxCellsX; cx++) {
+  for (int cy = 0; cy < g_ncy; cy++) {
+    for (int cx = 0; cx < g_ncx; cx++) {
       int e = g_cell_entry[cy][cx], v = g_cells[cy][cx];
       if (e < 0 || (e >> 10 & 7) != 7)
         continue;
@@ -583,7 +710,7 @@ static void FindFallParts(void) {
       if (IsWaterCell(v) && FallBeside(cy, cx, -1) && FallBeside(cy, cx, 1))
         g_cells[cy][cx] = kCellFall, g_cell_anim[cy][cx] = -1;
     }
-    for (int cx = 0; cx < kMaxCellsX; cx++) {
+    for (int cx = 0; cx < g_ncx; cx++) {
       int e = g_cell_entry[cy][cx];
       // 0x1c8, accanto alla cima, per il gioco e' acqua (0x08)
       int v = g_cells[cy][cx];
@@ -614,8 +741,8 @@ bool HdWater_IsRockEntry(int e) {
 }
 
 static void FindTroughs(void) {
-  for (int cy = 0; cy < kMaxCellsY - 1; cy++) {
-    for (int cx = 0; cx < kMaxCellsX; cx++) {
+  for (int cy = 0; cy < g_ncy - 1; cy++) {
+    for (int cx = 0; cx < g_ncx; cx++) {
       if (HdWater_IsTroughPair(g_cell_entry[cy][cx], g_cell_entry[cy + 1][cx]) && g_cells[cy][cx] == kCellOther &&
           g_cells[cy + 1][cx] == kCellOther)
         g_cells[cy][cx] = g_cells[cy + 1][cx] = kCellTrough;
@@ -628,8 +755,9 @@ static void FindTroughs(void) {
 // HD, fatta coi colori, saltava avanti e indietro (archi presi per sassi con
 // la schiuma, soprattutto quando la terra e' fuori dallo schermo). Un pixel
 // che cambia fra le tre fasi e' sempre acqua; quelli fissi seguono i colori.
-// g_anim_var[casella][riga]: bit 7 - x se il pixel cambia
-static uint8 g_anim_var[32][8];
+// g_anim_var[0][casella][riga]: bit 7 - x se il pixel cambia; [1]: the same
+// for the tile flipped left to right
+static uint8 g_anim_var[2][32][8];
 static int g_anim_first = -1;   // prima casella animata, -1 se non si sa
 
 static void ComputeAnimMask(void) {
@@ -639,7 +767,7 @@ static void ComputeAnimMask(void) {
   g_anim_first = (animated_tile_vram_addr - 0x2000) >> 4;
   for (int tile = 0; tile < 32; tile++) {
     for (int row = 0; row < 8; row++) {
-      uint8 diff = 0;
+      uint8 diff = 0, flipped = 0;
       int idx0[8];
       for (int ph = 0; ph < 3; ph++) {
         for (int x = 0; x < 8; x++) {
@@ -647,10 +775,10 @@ static void ComputeAnimMask(void) {
           if (ph == 0)
             idx0[x] = v;
           else if (v != idx0[x])
-            diff |= 0x80 >> x;
+            diff |= 0x80 >> x, flipped |= 1 << x;
         }
       }
-      g_anim_var[tile][row] = diff;
+      g_anim_var[0][tile][row] = diff, g_anim_var[1][tile][row] = flipped;
     }
   }
 }
@@ -659,7 +787,7 @@ static void ComputeAnimMask(void) {
 // none; in px, py the pixel of its tile, flips included
 static inline int AnimCellAt(int x, int y, int cam_x, int cam_y, int ext, int *px, int *py) {
   int cy, cx = CellXY(x, y, cam_x, cam_y, ext, &cy);
-  if (cx < 0 || cy < 0 || cx >= kMaxCellsX || cy >= kMaxCellsY)
+  if (cx < 0 || cy < 0 || cx >= g_ncx || cy >= g_ncy)
     return -1;
   int a = g_cell_anim[cy][cx];
   if (a < 0)
@@ -675,7 +803,7 @@ static bool AnimWaterPixel(int x, int y, int cam_x, int cam_y, int ext) {
   int px, py, a = AnimCellAt(x, y, cam_x, cam_y, ext, &px, &py);
   if (a < 0)
     return false;
-  return (g_anim_var[a & 0x1f][py] >> (7 - px) & 1) != 0;
+  return (g_anim_var[0][a & 0x1f][py] >> (7 - px) & 1) != 0;
 }
 
 // Nel Mondo Chiaro le onde animate della riva non hanno sempre l'attributo
@@ -683,18 +811,18 @@ static bool AnimWaterPixel(int x, int y, int cam_x, int cam_y, int ext) {
 // accanto all'acqua, o accanto (al massimo 2 passi) a quelle che lo sono
 static void KeepShoreAnim(void) {
   static uint8 keep[kMaxCellsY][kMaxCellsX];
-  for (int cy = 0; cy < kMaxCellsY; cy++)
-    for (int cx = 0; cx < kMaxCellsX; cx++)
+  for (int cy = 0; cy < g_ncy; cy++)
+    for (int cx = 0; cx < g_ncx; cx++)
       keep[cy][cx] = g_cells[cy][cx] == kCellWater || g_cells[cy][cx] == kCellShallow;
   for (int step = 0; step < 3; step++) {
-    for (int cy = 0; cy < kMaxCellsY; cy++) {
-      for (int cx = 0; cx < kMaxCellsX; cx++) {
+    for (int cy = 0; cy < g_ncy; cy++) {
+      for (int cx = 0; cx < g_ncx; cx++) {
         if (keep[cy][cx] || g_cell_anim[cy][cx] < 0)
           continue;
         for (int dy = -1; dy <= 1 && !keep[cy][cx]; dy++)
           for (int dx = -1; dx <= 1; dx++) {
             int y = cy + dy, x = cx + dx;
-            if (y >= 0 && x >= 0 && y < kMaxCellsY && x < kMaxCellsX && keep[y][x] && keep[y][x] < 2 + step) {
+            if (y >= 0 && x >= 0 && y < g_ncy && x < g_ncx && keep[y][x] && keep[y][x] < 2 + step) {
               keep[cy][cx] = 2 + step;
               break;
             }
@@ -702,22 +830,31 @@ static void KeepShoreAnim(void) {
       }
     }
   }
-  for (int cy = 0; cy < kMaxCellsY; cy++)
-    for (int cx = 0; cx < kMaxCellsX; cx++)
+  for (int cy = 0; cy < g_ncy; cy++)
+    for (int cx = 0; cx < g_ncx; cx++)
       if (!keep[cy][cx])
         g_cell_anim[cy][cx] = -1;
 }
 
-// Che cosa e' ogni cella 8x8 della vista all'aperto: cascata, acqua (attributo
-// 0x08/0x09) o altro. Vero se c'e' una cascata
-static bool ClassifyCells(int width, int height, int cam_x, int cam_y, int ext) {
+typedef struct CellJob {
+  int width, height, cam_x, cam_y, ext;
+  bool any[kHdParMaxParts];
+} CellJob;
+
+static void CellRows(void *ctx, int part, int begin, int end) {
+  CellJob *j = (CellJob *)ctx;
+  int width = j->width, height = j->height, cam_x = j->cam_x, cam_y = j->cam_y, ext = j->ext;
   bool world = overworld_screen_index < 0x80;  // non nelle aree speciali (Dominio di Zora...)
+  bool dark = DarkWorldShown(), game_map = world && !HdWorld_BackgroundFromImages();
   const uint8 *attr8 = GetMap8toTileAttr();
   int x0 = ((cam_x - ext) & ~7) - kCellMargin * 8, y0 = (cam_y & ~7) - kCellMargin * 8;
   bool any = false;
-  for (int cy = 0; cy < kMaxCellsY; cy++) {
-    for (int cx = 0; cx < kMaxCellsX; cx++) {
+  for (int cy = begin; cy < end; cy++) {
+    bool in_map = false;  // cells of the current area, from the game's map (CellEntry)
+    for (int cx = 0; cx < g_ncx; cx++) {
       int wx = x0 + cx * 8, wy = y0 + cy * 8;
+      if (cx == 0 || (wx & 511) == 0)
+        in_map = game_map && wx >= 0 && wy >= 0 && HdWorld_InsideCurrentArea(wx, wy);
       uint8 v = kCellOther;
       g_cell_attr[cy][cx] = 0;
       g_cell_entry[cy][cx] = -1;
@@ -727,7 +864,7 @@ static bool ClassifyCells(int width, int height, int cam_x, int cam_y, int ext) 
       if (world && HdWater_IsSky(wx, wy)) {
         v = kCellSky;
       } else if (wx < cam_x - ext + width + kCellMargin * 8 && wy < cam_y + height + kCellMargin * 8) {
-        int e = CellEntry(wx, wy);
+        int e = in_map ? Overworld_GetMap8AtLocation((uint16)wx >> 3, (uint16)wy) : CellEntry(wx, wy);
         if (e >= 0) {
           g_cell_attr[cy][cx] = attr8[e & 0x1ff];
           g_cell_entry[cy][cx] = (int16)(e & 0x1fff);
@@ -737,7 +874,6 @@ static bool ClassifyCells(int width, int height, int cam_x, int cam_y, int ext) 
           // anche i fiori (crocette chiare): li' contano solo le caselle d'acqua
           // (nel Mondo Chiaro alcune onde della riva hanno altri attributi)
           int at = (e & 0x3ff) - g_anim_first, ea = attr8[e & 0x1ff];
-          bool dark = DarkWorldShown();
           // animated cell: tile number, flips (bits 8-9) and palette (bits 10-12)
           bool anim = g_anim_first >= 0 && at >= 0 && at < 32 && !HdWater_IsWaterfallEntry(e) && ea != 0x4b;
           int16 code = (int16)(at | (e & 0x4000 ? 0x100 : 0) | (e & 0x8000 ? 0x200 : 0) | (e & 0x1c00));
@@ -760,6 +896,24 @@ static bool ClassifyCells(int width, int height, int cam_x, int cam_y, int ext) 
       g_cells[cy][cx] = v;
     }
   }
+  j->any[part] |= any;
+}
+
+// Che cosa e' ogni cella 8x8 della vista all'aperto: cascata, acqua (attributo
+// 0x08/0x09) o altro. Vero se c'e' una cascata
+static bool ClassifyCells(int width, int height, int cam_x, int cam_y, int ext) {
+  g_ncx = IntMin(IntMax(kScreenCellsX, width / 8 + 2 + 2 * kCellMargin), kMaxCellsX);
+  g_ncy = IntMin(IntMax(kScreenCellsY, height / 8 + 2 + 2 * kCellMargin), kMaxCellsY);
+  CellJob j = { width, height, cam_x, cam_y, ext };
+  // the maps of the areas are read here, once: not by the threads
+  int x0 = IntMax(cam_x - ext - (kCellMargin + 1) * 8, 0), y0 = IntMax(cam_y - (kCellMargin + 1) * 8, 0);
+  for (int y = y0; y < cam_y + height + (kCellMargin + 1) * 8; y = (y | 511) + 1)
+    for (int x = x0; x < cam_x - ext + width + (kCellMargin + 1) * 8; x = (x | 511) + 1)
+      CellEntry(x, y);
+  HdPar_ForMax(CellRows, &j, g_ncy, g_ncx * g_ncy / kPixelsPerThread);
+  bool any = false;
+  for (int p = 0; p < kHdParMaxParts; p++)
+    any |= j.any[p];
   if (!DarkWorldShown())
     KeepShoreAnim();
   if (any)
@@ -875,7 +1029,7 @@ static int DungeonDepthAt(int wx, int wy) {
 
 static inline int CellAt(int x, int y, int cam_x, int cam_y, int ext) {
   int cy, cx = CellXY(x, y, cam_x, cam_y, ext, &cy);
-  return cx >= 0 && cy >= 0 && cx < kMaxCellsX && cy < kMaxCellsY ? g_cells[cy][cx] : kCellUnknown;
+  return cx >= 0 && cy >= 0 && cx < g_ncx && cy < g_ncy ? g_cells[cy][cx] : kCellUnknown;
 }
 
 // Riga del mondo dove comincia la cima della cascata sopra il pixel, -1 se il
@@ -884,7 +1038,7 @@ static inline int CellAt(int x, int y, int cam_x, int cam_y, int ext) {
 static int LipTop(int x, int y, int cam_x, int cam_y, int ext) {
   int y0 = ((cam_y & ~7) >> 3) - kCellMargin;
   int cy, cx = CellXY(x, y, cam_x, cam_y, ext, &cy);
-  if (cx < 0 || cy < 0 || cx >= kMaxCellsX || cy >= kMaxCellsY || !g_cell_lip[cy][cx])
+  if (cx < 0 || cy < 0 || cx >= g_ncx || cy >= g_ncy || !g_cell_lip[cy][cx])
     return -1;
   while (cy > 0 && g_cell_lip[cy - 1][cx])
     cy--;
@@ -897,89 +1051,179 @@ static int LipTop(int x, int y, int cam_x, int cam_y, int ext) {
 // terreno e cascate, cosi' c'e' schiuma anche alla base delle cascate). L'HUD
 // e' "trasparente", gli sprite valgono come lo sfondo sotto (ClassifyRows);
 // fuori dall'immagine non c'e' riva.
+// Kept upside down, as nearness (limit - distance, 0 = at the limit or
+// farther): it fits in a byte and stops at 0 by itself, so 16 pixels go
+// together and the margin around the picture needs no care
 
-static inline int MinI(int a, int b) {
-  return a < b ? a : b;
+// One row of n pixels: from the row beside it (above going down, below going
+// up), then from the pixels on its left (back: on its right)
+#if WATER_SSE2
+static inline Group FromBeside(const uint8 *row, const uint8 *beside) {
+  Group straight = _mm_subs_epu8(GroupLoad(beside), _mm_set1_epi8(3));
+  Group across = _mm_subs_epu8(_mm_max_epu8(GroupLoad(beside - 1), GroupLoad(beside + 1)), _mm_set1_epi8(4));
+  return _mm_max_epu8(GroupLoad(row), _mm_max_epu8(straight, across));
 }
 
-// Trasformata a due passate su un'immagine w x h (w >= 2)
-static void Chamfer(uint16 *d, int w, int h) {
-  // andata: vicini a sinistra e sopra; la prima riga e le colonne ai bordi a
-  // parte, cosi' il ciclo interno non ha controlli
-  for (int x = 1; x < w; x++)
-    d[x] = MinI(d[x], d[x - 1] + 3);
-  for (int y = 1; y < h; y++) {
-    uint16 *row = d + y * w;
-    const uint16 *up = row - w;
-    int v = MinI(row[0], MinI(up[0] + 3, up[1] + 4));
-    row[0] = v;
-    for (int x = 1; x < w - 1; x++) {
-      v = MinI(MinI(row[x], v + 3), MinI(up[x] + 3, MinI(up[x - 1] + 4, up[x + 1] + 4)));
-      row[x] = v;
+static void SpreadRow(uint8 *row, const uint8 *beside, int n) {
+  const Group ramp = _mm_setr_epi8(3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36, 39, 42, 45, 48);
+  int last = 0;
+  for (int x = 0; x < n; x += 16) {
+    Group t = FromBeside(row + x, beside + x);
+    if (!last && GroupBits(_mm_cmpeq_epi8(t, _mm_setzero_si128())) == 0xffff) {
+      _mm_storeu_si128((__m128i *)(row + x), t);
+      continue;  // nothing near
     }
-    row[w - 1] = MinI(MinI(row[w - 1], v + 3), MinI(up[w - 1] + 3, up[w - 2] + 4));
-  }
-  // ritorno: vicini a destra e sotto
-  for (int x = w - 2; x >= 0; x--)
-    d[(h - 1) * w + x] = MinI(d[(h - 1) * w + x], d[(h - 1) * w + x + 1] + 3);
-  for (int y = h - 2; y >= 0; y--) {
-    uint16 *row = d + y * w;
-    const uint16 *dn = row + w;
-    int v = MinI(row[w - 1], MinI(dn[w - 1] + 3, dn[w - 2] + 4));
-    row[w - 1] = v;
-    for (int x = w - 2; x > 0; x--) {
-      v = MinI(MinI(row[x], v + 3), MinI(dn[x] + 3, MinI(dn[x + 1] + 4, dn[x - 1] + 4)));
-      row[x] = v;
-    }
-    row[0] = MinI(MinI(row[0], v + 3), MinI(dn[0] + 3, dn[1] + 4));
+    t = _mm_max_epu8(t, _mm_subs_epu8(_mm_slli_si128(t, 1), _mm_set1_epi8(3)));
+    t = _mm_max_epu8(t, _mm_subs_epu8(_mm_slli_si128(t, 2), _mm_set1_epi8(6)));
+    t = _mm_max_epu8(t, _mm_subs_epu8(_mm_slli_si128(t, 4), _mm_set1_epi8(12)));
+    t = _mm_max_epu8(t, _mm_subs_epu8(_mm_slli_si128(t, 8), _mm_set1_epi8(24)));
+    t = _mm_max_epu8(t, _mm_subs_epu8(_mm_set1_epi8((char)last), ramp));
+    _mm_storeu_si128((__m128i *)(row + x), t);
+    last = _mm_extract_epi16(t, 7) >> 8;
   }
 }
 
-// Ogni parte calcola una striscia di colonne piu' un margine per lato largo
-// quanto il limite: un percorso piu' corto del limite non esce dal margine,
-// quindi nella striscia il risultato e' lo stesso dell'immagine intera
-typedef struct DistJob {
-  int w, h, seed_lo, seed_hi, cap, margin;
-} DistJob;
-
-static uint16 *g_band[kHdParMaxParts];
-static int g_band_cap[kHdParMaxParts];
-
-static void DistBand(void *ctx, int part, int x0, int x1) {
-  const DistJob *j = (const DistJob *)ctx;
-  int w = j->w, h = j->h;
-  int a = x0 - j->margin, b = x1 + j->margin;
-  if (a < 0) a = 0;
-  if (b > w) b = w;
-  int bw = b - a;
-  if (bw * h > g_band_cap[part]) {
-    uint16 *p = realloc(g_band[part], bw * h * sizeof(uint16));
-    if (!p) {
-      for (int y = 0; y < h; y++)
-        for (int x = x0; x < x1; x++)
-          g_dist[y * w + x] = (uint16)j->cap;
-      return;
+static void SpreadRowBack(uint8 *row, const uint8 *beside, int n) {
+  const Group ramp = _mm_setr_epi8(48, 45, 42, 39, 36, 33, 30, 27, 24, 21, 18, 15, 12, 9, 6, 3);
+  int last = 0;
+  for (int x = n - 16; x >= 0; x -= 16) {
+    Group t = FromBeside(row + x, beside + x);
+    if (!last && GroupBits(_mm_cmpeq_epi8(t, _mm_setzero_si128())) == 0xffff) {
+      _mm_storeu_si128((__m128i *)(row + x), t);
+      continue;
     }
-    g_band[part] = p, g_band_cap[part] = bw * h;
+    t = _mm_max_epu8(t, _mm_subs_epu8(_mm_srli_si128(t, 1), _mm_set1_epi8(3)));
+    t = _mm_max_epu8(t, _mm_subs_epu8(_mm_srli_si128(t, 2), _mm_set1_epi8(6)));
+    t = _mm_max_epu8(t, _mm_subs_epu8(_mm_srli_si128(t, 4), _mm_set1_epi8(12)));
+    t = _mm_max_epu8(t, _mm_subs_epu8(_mm_srli_si128(t, 8), _mm_set1_epi8(24)));
+    t = _mm_max_epu8(t, _mm_subs_epu8(_mm_set1_epi8((char)last), ramp));
+    _mm_storeu_si128((__m128i *)(row + x), t);
+    last = _mm_cvtsi128_si32(t) & 0xff;
   }
-  uint16 *d = g_band[part];
-  for (int y = 0; y < h; y++) {
-    const uint8 *k = g_kind + y * w + a;
-    uint16 *row = d + y * bw;
-    for (int x = 0; x < bw; x++)
-      row[x] = k[x] >= j->seed_lo && k[x] <= j->seed_hi ? 0 : (uint16)j->cap;
+}
+#else
+// Mostly land (all at the limit) and open water (all 0): only the pixels
+// between the two are worked out
+static bool SkipGroup(const uint8 *row, const uint8 *beside, int *last) {
+  uint64 v = *(const uint64 *)row;
+  if (v == EACH_BYTE(g_near_cap)) {
+    *last = g_near_cap;
+    return true;
   }
-  if (bw >= 2)
-    Chamfer(d, bw, h);
-  for (int y = 0; y < h; y++)
-    memcpy(g_dist + y * w + x0, d + y * bw + (x0 - a), (x1 - x0) * sizeof(uint16));
+  return !v && !*last && !*(const uint64 *)beside && !beside[-1] && !beside[8];
 }
 
-// Distanza dai pixel con seed_lo <= g_kind <= seed_hi, fino a cap_px pixel
+static void SpreadRow(uint8 *row, const uint8 *beside, int n) {
+  int last = 0;
+  for (int x = 0; x < n; x += 8) {
+    if (SkipGroup(row + x, beside + x, &last))
+      continue;
+    int left = beside[x - 1], mid = beside[x];
+    for (int i = x; i < x + 8; i++) {
+      int v = row[i] + 3, right = beside[i + 1];
+      if (last > v) v = last;
+      if (mid > v) v = mid;
+      if (left - 1 > v) v = left - 1;
+      if (right - 1 > v) v = right - 1;
+      left = mid, mid = right;
+      row[i] = (uint8)(last = v - 3);
+    }
+  }
+}
+
+static void SpreadRowBack(uint8 *row, const uint8 *beside, int n) {
+  int last = 0;
+  for (int x = n - 8; x >= 0; x -= 8) {
+    if (SkipGroup(row + x, beside + x, &last))
+      continue;
+    int right = beside[x + 8], mid = beside[x + 7];
+    for (int i = x + 7; i >= x; i--) {
+      int v = row[i] + 3, left = beside[i - 1];
+      if (last > v) v = last;
+      if (mid > v) v = mid;
+      if (left - 1 > v) v = left - 1;
+      if (right - 1 > v) v = right - 1;
+      right = mid, mid = left;
+      row[i] = (uint8)(last = v - 3);
+    }
+  }
+}
+#endif
+
+// Distanza dai pixel con g_kind seed_lo o seed_hi, fino a cap_px pixel
 // (oltre vale cap_px): ogni uso chiede solo quanto gli serve
 static void ComputeDistance(int w, int h, int seed_lo, int seed_hi, int cap_px) {
-  DistJob j = { w, h, seed_lo, seed_hi, MinI(cap_px * kDistUnit, kDistMax), cap_px + 1 };
-  HdPar_ForParts(DistBand, &j, w);
+  int n = g_stride - kPixAlign;
+  g_near_cap = cap_px * kDistUnit;
+  for (int y = 0; y < h; y++) {
+    const uint8 *k = g_kind + y * g_stride;
+    uint8 *d = g_near + y * g_stride;
+#if WATER_SSE2
+    for (int x = 0; x < n; x += 16)
+      GroupStore(d + x, GroupAnd(GroupOr(GroupIs(k + x, seed_lo), GroupIs(k + x, seed_hi)), GroupOf(g_near_cap)));
+#else
+    for (int x = 0; x < n; x += 8) {
+      uint64 m = GroupIs(k + x, seed_lo) | GroupIs(k + x, seed_hi);
+      *(uint64 *)(d + x) = (m >> 7) * g_near_cap;
+    }
+#endif
+  }
+  for (int y = 0; y < h; y++)
+    SpreadRow(g_near + y * g_stride, g_near + (y - 1) * g_stride, n);
+  for (int y = h - 1; y >= 0; y--)
+    SpreadRowBack(g_near + y * g_stride, g_near + (y + 1) * g_stride, n);
+}
+
+// The squares of kWetSide pixels with water (or a waterfall) in them or in one
+// of the 8 around, the only ones the steps of the shore look at: they move the
+// shore by less than that
+enum { kWetSide = 64 };
+static uint8 *g_wet;
+static int g_wet_cap, g_wet_nx, g_wet_ny;
+
+static bool SquareHasWater(int x0, int y0, int x1, int y1) {
+  for (int y = y0; y < y1; y++)
+    for (int x = x0; x < x1; x += kGroup) {
+      const uint8 *k = g_kind + y * g_stride + x;
+      if (GroupBits(GroupOr(GroupIs(k, 1), GroupIs(k, 2))))
+        return true;
+    }
+  return false;
+}
+
+static bool FindWetSquares(int w, int h) {
+  int nx = (w + kWetSide - 1) / kWetSide, ny = (h + kWetSide - 1) / kWetSide, n = nx * ny;
+  if (n * 2 > g_wet_cap) {
+    uint8 *p = realloc(g_wet, n * 2);
+    if (!p)
+      return false;
+    g_wet = p, g_wet_cap = n * 2;
+  }
+  g_wet_nx = nx, g_wet_ny = ny;
+  memset(g_wet, 0, n);
+  for (int y = 0; y < ny; y++)
+    for (int x = 0; x < nx; x++) {
+      int x0 = x * kWetSide, y0 = y * kWetSide;
+      if (!SquareHasWater(x0, y0, IntMin(x0 + kWetSide, w), IntMin(y0 + kWetSide, h)))
+        continue;
+      for (int yy = IntMax(y - 1, 0); yy <= IntMin(y + 1, ny - 1); yy++)
+        for (int xx = IntMax(x - 1, 0); xx <= IntMin(x + 1, nx - 1); xx++)
+          g_wet[yy * nx + xx] = true;
+    }
+  return true;
+}
+
+// The next run of wet pixels of row y from *x1 on: *x0 to *x1
+static inline bool NextWet(int y, int w, int *x0, int *x1) {
+  const uint8 *wet = g_wet + y / kWetSide * g_wet_nx;
+  int b = (*x1 + kWetSide - 1) / kWetSide;
+  while (b < g_wet_nx && !wet[b])
+    b++;
+  *x0 = b * kWetSide;
+  while (b < g_wet_nx && wet[b])
+    b++;
+  *x1 = IntMin(b * kWetSide, w);
+  return *x0 < *x1;
 }
 
 // Colori dell'acqua di questa scena: i piu' frequenti fra i pixel marcati
@@ -990,6 +1234,7 @@ static void ComputeDistance(int w, int h, int seed_lo, int seed_hi, int cap_px) 
 enum { kMaxColors = 64, kMaxWaterColors = 8 };
 static uint32 g_water_colors[kMaxWaterColors];
 static int g_num_water_colors, g_water_min_luma;
+static uint32 g_first_color;  // the first of the last draw
 
 // Stessa tinta: il verde e il blu rispetto al rosso vanno nello stesso verso
 // (o sono quasi uguali al rosso)
@@ -1008,28 +1253,55 @@ static bool SameTint(uint32 a, uint32 b) {
 // (ShorePixels arriva a 48 pixel) con un alone di schiuma bianca
 static bool IsWaterTint(uint32 c);
 
-static void FindWaterColors(int n, int n_water, bool tint_only, bool prefer_tint) {
+// How many pixels of each colour, in the order they are met; past kMaxColors
+// only the first ones count
+typedef struct ColorCount {
   uint32 col[kMaxColors];
-  int cnt[kMaxColors], inner[kMaxColors], nc = 0, last = -1;
-  for (int i = 0; i < n; i++) {
-    if (g_kind[i] != 1 || g_fixed[i] || g_spr[i])
-      continue;  // le onde animate non contano: hanno i colori della fase
-    uint32 c = g_pre[i] & 0xffffff;
-    if (tint_only && !IsWaterTint(c))
-      continue;
-    if (last < 0 || col[last] != c) {
-      last = -1;
-      for (int j = 0; j < nc; j++)
-        if (col[j] == c) { last = j; break; }
-      if (last < 0) {
-        if (nc == kMaxColors)
-          continue;
-        col[nc] = c, cnt[nc] = 0, inner[nc] = 0, last = nc++;
+  int cnt[kMaxColors], inner[kMaxColors], nc;
+} ColorCount;
+
+static inline uint32 ColorHash(uint32 c) {
+  return c * 2654435761u >> 23;  // 0-511
+}
+
+static void CountColors(ColorCount *cc, int w, int h, bool tint_only) {
+  uint8 slot[512];  // colour of each hash, + 1: a guess, checked
+  memset(slot, 0, sizeof(slot));
+  cc->nc = 0;
+  int inner_max = g_near_cap - 4 * kDistUnit;
+  for (int y = 0; y < h; y++)
+    for (int x0, x1 = 0; NextWet(y, w, &x0, &x1);)
+      for (int x = x0; x < x1; x += kGroup) {
+        int i = y * g_stride + x;
+        // le onde animate non contano: hanno i colori della fase
+        unsigned m = GroupBits(GroupAnd(GroupIs(g_kind + i, 1), GroupIs(g_fixed + i, 0)));
+        for (; m; m &= m - 1) {
+          int p = i + LowestBit(m);
+          if (g_spr[p])
+            continue;
+          uint32 c = g_pre[p] & 0xffffff, hash = ColorHash(c);
+          int k = slot[hash] - 1;
+          if (k < 0 || cc->col[k] != c) {
+            if (tint_only && !IsWaterTint(c))
+              continue;
+            for (k = 0; k < cc->nc && cc->col[k] != c; k++) {}
+            if (k == kMaxColors)
+              continue;
+            if (k == cc->nc)
+              cc->col[k] = c, cc->cnt[k] = 0, cc->inner[k] = 0, cc->nc++;
+            slot[hash] = (uint8)(k + 1);
+          }
+          cc->cnt[k]++;
+          cc->inner[k] += g_near[p] <= inner_max;
+        }
       }
-    }
-    cnt[last]++;
-    inner[last] += g_dist[i] >= 4 * kDistUnit;
-  }
+}
+
+static void FindWaterColors(int w, int h, int n_water, bool tint_only, bool prefer_tint) {
+  static ColorCount cc;
+  CountColors(&cc, w, h, tint_only);
+  uint32 *col = cc.col;
+  int *cnt = cc.cnt, *inner = cc.inner, nc = cc.nc;
   // il bordo scuro delle vasche e le linee della riva stanno solo vicino alla
   // riva: non sono colori dell'acqua anche se sono frequenti
   for (int j = 0; j < nc; j++)
@@ -1076,16 +1348,15 @@ static void FindWaterColors(int n, int n_water, bool tint_only, bool prefer_tint
   // frequente cambiava a ogni fase delle onde (9 fotogrammi) e la fascia lungo
   // la riva si schiariva e si scuriva: resta quello di prima finche' e' ancora
   // un colore dell'acqua con almeno il 60% dei pixel del primo
-  static uint32 prev_first;
   for (int j = 1; j < g_num_water_colors; j++) {
-    if (g_water_colors[j] == prev_first && found[j] * 10 >= found[0] * 6) {
+    if (g_water_colors[j] == g_first_color && found[j] * 10 >= found[0] * 6) {
       uint32 c = g_water_colors[0];
       g_water_colors[0] = g_water_colors[j], g_water_colors[j] = c;
       break;
     }
   }
   if (g_num_water_colors)
-    prev_first = g_water_colors[0];
+    g_first_color = g_water_colors[0];
 }
 
 // Screen brightness (INIDISP fades): the water is drawn at full brightness
@@ -1138,151 +1409,6 @@ static inline bool IsNearWaterColor(uint32 c, int tol) {
   return false;
 }
 
-// I pezzetti di riva piccoli (meno di 24 pixel) che toccano l'acqua sono
-// acqua: i pixel scuri delle onde animate dello SNES sul bordo della riva
-// facevano dei cerchietti di schiuma. Sassi e pali sono molto piu' grandi.
-// The 4 neighbors of pixel p in a w-wide image of n pixels (-1 = outside)
-static inline void Neighbors4(int p, int w, int n, int nb[4]) {
-  int x = p % w;
-  nb[0] = x > 0 ? p - 1 : -1, nb[1] = x < w - 1 ? p + 1 : -1;
-  nb[2] = p >= w ? p - w : -1, nb[3] = p + w < n ? p + w : -1;
-}
-
-// g_sum2 fa da pila: si riempie dopo, in BlurWater
-static void FillSmallIslands(int w, int h) {
-  enum { kSmallIsland = 24 };
-  uint32 *st = g_sum2;
-  int n = w * h;
-  for (int y0 = 0; y0 < h; y0++)
-  for (int x0 = 0; x0 < w; x0++) {
-    // si parte solo dalla riva attaccata all'acqua e ci si ferma appena il
-    // pezzo e' grande o tocca un pezzo grande gia' visto: sulla terra
-    // lontana non si fa niente
-    int i = y0 * w + x0;
-    if (g_kind[i] != 3)
-      continue;
-    if (!(x0 > 0 && g_kind[i - 1] == 1) && !(x0 < w - 1 && g_kind[i + 1] == 1) &&
-        !(y0 > 0 && g_kind[i - w] == 1) && !(y0 < h - 1 && g_kind[i + w] == 1))
-      continue;
-    int top = 0, head = 0;
-    bool water = false, big = false;
-    st[top++] = i, g_kind[i] = 4;
-    while (head < top && !big) {
-      int q[4];
-      Neighbors4(st[head++], w, n, q);
-      for (int j = 0; j < 4; j++) {
-        if (q[j] < 0)
-          continue;
-        uint8 k = g_kind[q[j]];
-        if (k == 3) {
-          g_kind[q[j]] = 4, st[top++] = q[j];
-          if (top >= kSmallIsland)
-            big = true;
-        } else if (k == 1) {
-          water = true;
-        } else if (k == 5) {
-          big = true;
-        }
-      }
-    }
-    bool fill = water && !big;
-    for (int j = 0; j < top; j++) {
-      g_kind[st[j]] = fill ? 1 : 5;
-      if (fill)
-        g_depth[st[j]] = 0;
-    }
-  }
-  for (int i = 0; i < n; i++)
-    if (g_kind[i] == 5)
-      g_kind[i] = 3;
-}
-
-// Media dei colori dell'acqua (prima delle luci) in un quadrato di lato
-// 2r+1: toglie le righe dell'acqua dello SNES ma tiene le zone chiare
-// dell'acqua bassa e quelle scure dell'acqua profonda
-// Per pixel tre numeri a 32 bit, che si sommano come numeri interi perche'
-// ogni campo resta nel suo spazio (il quadrato ha 225 pixel):
-//  [0] rosso | verde << 16          (fino a 225 * 255 = 57375 ciascuno)
-//  [1] blu | quanti << 16 | quanti bassi << 24   (quanti fino a 225)
-//  [2] quanti con profondita' nota
-// La meta' della memoria di prima: la media e' limitata dalla memoria
-typedef struct BlurJob {
-  int w, h, r;
-  uint32 *acc;
-} BlurJob;
-
-static void BlurRows(void *ctx, int part, int y0, int y1) {
-  const BlurJob *j = (const BlurJob *)ctx;
-  int w = j->w, r = j->r;
-  uint32 *s = g_sum;
-  for (int y = y0; y < y1; y++) {
-    uint32 acc[kSumCh] = { 0 };
-    const uint32 *pre = g_pre + y * w;
-    const uint8 *k = g_kind + y * w, *dp = g_depth + y * w, *fx = g_fixed + y * w;
-    // le onde animate contano col colore dell'acqua, non con quello della
-    // fase (gli archi scuri facevano una macchia che cambiava ogni 9 fotogrammi)
-    uint32 wc = g_num_water_colors ? g_water_colors[0] : 0;
-    // gli sprite sopra l'acqua (7) contano come l'acqua accanto
-    // (FillSpriteHoles): senza, il confine fra acqua alta e bassa si spostava
-    // vicino a loro
-    for (int x = -r; x < w + r; x++) {
-      int xin = x + r, xout = x - r - 1;
-      if (xin < w && (k[xin] == 1 || k[xin] == 7)) {
-        uint32 c = fx[xin] && wc ? wc : pre[xin];
-        acc[0] += (c >> 16 & 0xff) | (c >> 8 & 0xff) << 16;
-        acc[1] += (c & 0xff) | 1 << 16 | (uint32)(dp[xin] == 2) << 24;
-        acc[2] += dp[xin] != 0;
-      }
-      if (xout >= 0 && (k[xout] == 1 || k[xout] == 7)) {
-        uint32 c = fx[xout] && wc ? wc : pre[xout];
-        acc[0] -= (c >> 16 & 0xff) | (c >> 8 & 0xff) << 16;
-        acc[1] -= (c & 0xff) | 1 << 16 | (uint32)(dp[xout] == 2) << 24;
-        acc[2] -= dp[xout] != 0;
-      }
-      if (x >= 0 && x < w)
-        memcpy(&s[(y * w + x) * kSumCh], acc, sizeof(acc));
-    }
-  }
-}
-
-// in verticale riga per riga, con una somma per colonna (scorrere la memoria
-// per colonne era lento); ogni parte ha le sue colonne
-static void BlurCols(void *ctx, int part, int x0, int x1) {
-  const BlurJob *j = (const BlurJob *)ctx;
-  int h = j->h, r = j->r, m = j->w * kSumCh;
-  int j0 = x0 * kSumCh, j1 = x1 * kSumCh;
-  uint32 *acc = j->acc, *s = g_sum, *t = g_sum2;
-  memset(acc + j0, 0, (j1 - j0) * sizeof(uint32));
-  for (int y = -r; y < h + r; y++) {
-    int yin = y + r, yout = y - r - 1;
-    if (yin < h) {
-      const uint32 *p = s + yin * m;
-      for (int i = j0; i < j1; i++) acc[i] += p[i];
-    }
-    if (yout >= 0) {
-      const uint32 *p = s + yout * m;
-      for (int i = j0; i < j1; i++) acc[i] -= p[i];
-    }
-    if (y >= 0 && y < h)
-      memcpy(t + y * m + j0, acc + j0, (j1 - j0) * sizeof(uint32));
-  }
-}
-
-static void BlurWater(int w, int h) {
-  int r = kBlurRadius;
-  static uint32 *acc;
-  static int acc_cap;
-  int m = w * kSumCh;
-  if (m > acc_cap) {
-    uint32 *a = realloc(acc, m * sizeof(uint32));
-    if (!a)
-      return;
-    acc = a, acc_cap = m;
-  }
-  BlurJob j = { w, h, r, acc };
-  HdPar_For(BlurRows, &j, h);
-  HdPar_ForParts(BlurCols, &j, w);
-}
 
 // Colore sottratto dalle luci in questo frame (g_hd_light_sub): la luce e'
 // pixel * fattore - g_light_sub. Il rapporto si calcola senza la sottrazione,
@@ -1370,8 +1496,27 @@ static void UpdateMistStep(void) {
   }
 }
 
+// A row of a puff of mist, n pixels, dx from its centre and dy2 = dy * dy. It
+// goes to own * (the pixel's colour) + (r, g, b), 0-255
+typedef struct MistColor {
+  float own, r, g, b;
+} MistColor;
+
+static void MistRow(int *__restrict row, int n, float dx0, float dy2, float inv, float alpha, MistColor to) {
+  float own = to.own, tr = to.r, tg = to.g, tb = to.b;
+  for (int x = 0; x < n; x++) {
+    int c = row[x];
+    float dx = dx0 + (float)x, q = FloatMax(1 - (dx * dx + dy2) * inv, 0);
+    float a = (c & 0x7f000000) == kLayerHud << 24 ? 0 : alpha * q * q;
+    float r = (float)(c >> 16 & 0xff), g = (float)(c >> 8 & 0xff), b = (float)(c & 0xff);
+    row[x] = (c & ~0xffffff) | (int)(r + (r * own + tr - r) * a + 0.5f) << 16 |
+             (int)(g + (g * own + tg - g) * a + 0.5f) << 8 | (int)(b + (b * own + tb - b) * a + 0.5f);
+  }
+}
+
 // dark: Mondo Oscuro all'aperto, nebbia nera come la schiuma della riva
 static void DrawMist(uint8 *pixels, int pitch, int width, int height, int cam_x, int cam_y, int ext, bool dark) {
+  static const MistColor kLight = { 0, 240, 246, 255 }, kDark = { 0.12f, 6, 2, 0 };
   for (int i = 0; i < g_num_mist; i++) {
     Mist *m = &g_mist[i];
     float k = (float)m->age / m->life;
@@ -1379,29 +1524,18 @@ static void DrawMist(uint8 *pixels, int pitch, int width, int height, int cam_x,
     // compare in fretta, svanisce piano
     float alpha = (k < 0.15f ? k / 0.15f : 1 - (k - 0.15f) / 0.85f) * 0.16f;
     float cx = m->x - cam_x + ext, cy = m->y - cam_y;
-    int x0 = (int)(cx - rad), x1 = (int)(cx + rad) + 1, y0 = (int)(cy - rad), y1 = (int)(cy + rad) + 1;
-    if (x1 < 0 || y1 < 0 || x0 >= width || y0 >= height)
-      continue;
+    int y0 = IntMax((int)(cy - rad), 0), y1 = IntMin((int)(cy + rad) + 1, height);
     // nelle fasce nere puo' andare: le ripulisce ClearHiddenBands (zelda_rtl.c)
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > width) x1 = width;
-    if (y1 > height) y1 = height;
     float inv = 1.0f / (rad * rad);
     for (int y = y0; y < y1; y++) {
-      uint32 *row = (uint32 *)(pixels + y * pitch);
-      for (int x = x0; x < x1; x++) {
-        float dx = x - cx, dy = y - cy, q = 1 - (dx * dx + dy * dy) * inv;
-        if (q <= 0 || (row[x] >> 24) == kLayerHud)
-          continue;
-        float a = alpha * q * q;
-        uint32 c = row[x];
-        float r = (float)(c >> 16 & 0xff), g = (float)(c >> 8 & 0xff), b = (float)(c & 0xff);
-        float tr = 240, tg = 246, tb = 255;
-        if (dark)
-          tr = r * 0.12f + 6, tg = g * 0.12f + 2, tb = b * 0.12f;
-        row[x] = PackColor(r + (tr - r) * a, g + (tg - g) * a, b + (tb - b) * a, c >> 24);
-      }
+      int *row = (int *)(pixels + y * pitch);
+      float dy = y - cy, dy2 = dy * dy, half2 = rad * rad - dy2;
+      if (half2 <= 0)
+        continue;
+      float half = sqrtf(half2);
+      int x0 = IntMax((int)(cx - half) - 1, 0), x1 = IntMin((int)(cx + half) + 2, width);
+      if (x0 < x1)
+        MistRow(row + x0, x1 - x0, x0 - cx, dy2, inv, alpha, dark ? kDark : kLight);
     }
   }
 }
@@ -1427,9 +1561,9 @@ typedef struct ClassJob {
 
 // Dentro la bocca: getto dal primo pixel azzurro della colonna in giu' (il
 // labbro scuro della bocca sopra l'acqua faceva una riga a trattini)
-static bool SpoutWaterBelow(int x, int y, int w, int cam_y) {
+static bool SpoutWaterBelow(int x, int y, int cam_y) {
   for (int yy = y, n = (y + cam_y) & 7; yy >= 0 && n >= 0; yy--, n--)
-    if (IsBluish(g_pre[yy * w + x]))
+    if (IsBluish(g_pre[yy * g_stride + x]))
       return true;
   return false;
 }
@@ -1441,16 +1575,99 @@ static inline void AddFallColor(float *s, uint32 c) {
   s[0] += c >> 16 & 0xff, s[1] += c >> 8 & 0xff, s[2] += c & 0xff;
 }
 
+// The cells with nothing special (most of the picture): what a pixel is and
+// its depth by its layer alone, the same rules as in ClassifyRows below.
+// g_plain_kind[1]: outside the area without the continuous world, no shore
+enum { kLutLayers = 16 };
+static uint8 g_plain_kind[2][kCellWarp + 1][kLutLayers], g_plain_depth[kCellWarp + 1][kLutLayers];
+
+static bool IsPlainCell(int cell) {
+  return cell == kCellOther || cell == kCellWater || cell == kCellShallow || cell == kCellSky || cell == kCellUnknown;
+}
+
+static void MakePlainTables(void) {
+  for (int cell = 0; cell <= kCellWarp; cell++)
+    for (int l = 0; l < kLutLayers; l++) {
+      bool water = IsWaterCell(cell), ground = l <= 1 || l == 5 || l == kLayerWater;
+      g_plain_depth[cell][l] = !water || !ground ? 0 : cell == kCellShallow ? 2 : 1;
+      bool is_water = l == kLayerWater && (water || cell == kCellUnknown);
+      bool land = l == kLayerWater ? cell != kCellSky : ground || l == kPpuLayerObjAsBg;
+      g_plain_kind[0][cell][l] = is_water ? 1 : land ? 3 : 0;
+      g_plain_kind[1][cell][l] = is_water;
+    }
+}
+
+// The pixels that change in row wy of the animated cell a (g_cell_anim), bit
+// 7 = the left one on the screen
+static inline uint8 CellWaves(int a, int wy) {
+  return g_anim_var[a >> 8 & 1][a & 0x1f][a & 0x200 ? 7 - (wy & 7) : wy & 7];
+}
+
 static void ClassifyRows(void *ctx, int part, int y0, int y1) {
   ClassJob *j = (ClassJob *)ctx;
   int w = j->w, cam_x = j->cam_x, cam_y = j->cam_y, ext = j->ext;
   bool outdoors = j->outdoors;
   int n_water = 0, n_fall = 0;
   float fall_sum[3] = { 0 };
+  bool quick = outdoors && !j->stream && !j->hud_holes && g_vis_x0 <= 0 && g_vis_x1 >= w;
   for (int y = y0; y < y1; y++) {
+    quick = quick && y < g_vis_y1;
     const uint32 *row = (const uint32 *)(j->pixels + y * j->pitch);
-    uint8 *k = g_kind + y * w, *dp = g_depth + y * w;
+    int row_at = y * g_stride;
+    uint8 *k = g_kind + row_at, *dp = g_depth + row_at, *fixed = g_fixed + row_at, *spr = g_spr + row_at;
+    uint32 *pre = g_pre + row_at;
+    memset(fixed, 0, w), memset(spr, 0, w);
+    int cell_end = 0;  // the 8x8 cell of x, up to cell_end
+    const uint8 *kind_of = NULL, *depth_of = NULL;  // its tables, if plain
+    unsigned waves = 0;  // its pixels that change, bit 0 = the last one
     for (int x = 0; x < w; x++) {
+      // most pixels: outdoors, scenery, in a cell with nothing special (the
+      // same as below in fewer steps)
+      if (quick) {
+        if (x >= cell_end) {
+          int cy, cx = CellXY(x, y, cam_x, cam_y, ext, &cy);
+          bool in = cx >= 0 && cy >= 0 && cx < g_ncx && cy < g_ncy;
+          int cell = in ? g_cells[cy][cx] : kCellUnknown, anim = in ? g_cell_anim[cy][cx] : -1;
+          cell_end = x + 8 - ((x - ext + cam_x) & 7);
+          // (the sky has no waves, whatever its tile)
+          waves = anim >= 0 && cell != kCellSky ? CellWaves(anim, y + cam_y) : 0;
+          // (the edges of the areas are edges of cells too)
+          int wx = x - ext + cam_x, wy = y + cam_y;
+          bool off = j->outside_area && !HdWorld_InsideCurrentArea(wx, wy) &&
+                     !(j->left_area >= 0 && HdWorld_InsideArea(j->left_area, wx, wy));
+          kind_of = IsPlainCell(cell) ? g_plain_kind[off][cell] : NULL, depth_of = g_plain_depth[cell];
+          // mostly it is all of one layer
+          uint32 l = row[x] >> 24, diff = 0;
+          if (kind_of && !waves && l != 4 && l != 6 && cell_end == x + 8 && cell_end <= w) {
+            for (int i = 1; i < 8; i++)
+              diff |= row[x + i] ^ row[x];
+            if (!(diff >> 24)) {
+              l = l < kLutLayers ? l : kLutLayers - 1;
+              memset(k + x, kind_of[l], 8), memset(dp + x, depth_of[l], 8);
+              n_water += kind_of[l] == 1 ? 8 : 0;
+              x += 7;
+              continue;
+            }
+          }
+        }
+        if (kind_of) {
+          for (int end = IntMin(cell_end, w); x < end; x++) {
+            uint32 l = row[x] >> 24;
+            if (l == 4 || l == 6)
+              break;
+            l = l < kLutLayers ? l : kLutLayers - 1;
+            int v = kind_of[l];
+            // onda animata della riva: acqua in ogni fase
+            if (waves >> (cell_end - 1 - x) & 1 && (l <= 1 || l == 5 || l == kLayerWater))
+              v = 1, fixed[x] = 1;
+            k[x] = v, dp[x] = depth_of[l], n_water += v == 1;
+          }
+          if (x >= IntMin(cell_end, w)) {
+            x--;
+            continue;
+          }
+        }
+      }
       uint32 l = row[x] >> 24;
       // l'acqua ignora gli sprite: per lei un pixel di uno sprite e' lo sfondo
       // che c'e' sotto (acqua o terreno, dalla casella; il colore e' gia' quello
@@ -1464,14 +1681,13 @@ static void ClassifyRows(void *ctx, int part, int y0, int y1) {
         // a letter of the ending: from here on it is the background under it
         // (its colour is already there, SpritesShowBackground)
         if (sl == kLayerHud)
-          g_pre[y * w + x] = (g_pre[y * w + x] & 0xffffff) | l << 24;
+          pre[x] = (pre[x] & 0xffffff) | l << 24;
       }
       int cell = outdoors && (l <= 1 || l == 5 || l == kLayerWater) ? CellAt(x, y, cam_x, cam_y, ext) : kCellUnknown;
       dp[x] = cell == kCellShallow ? 2 : cell == kCellWater ? 1 : 0;
       if (!outdoors && l == kLayerWater)
         dp[x] = DungeonDepthAt(x - ext + cam_x, y + cam_y);
-      g_fixed[y * w + x] = 0;
-      g_spr[y * w + x] = hole && x >= g_vis_x0 && x < g_vis_x1 && y < g_vis_y1 ? (sl == kLayerHud ? 2 : 1) : 0;
+      spr[x] = hole && x >= g_vis_x0 && x < g_vis_x1 && y < g_vis_y1 ? (sl == kLayerHud ? 2 : 1) : 0;
       int spout =!outdoors && j->falls ? SpoutAt(x - ext + cam_x, y + cam_y) : 0;
       if (x < g_vis_x0 || x >= g_vis_x1 || y >= g_vis_y1) {
         k[x] = 0;  // fasce nere: non e' una riva
@@ -1479,23 +1695,23 @@ static void ClassifyRows(void *ctx, int part, int y0, int y1) {
         k[x] = 0;  // portale fra i mondi: ne' acqua ne' riva (e' azzurro)
       } else if (spout && (sl == kLayerHud || sl == 4 || sl == 6)) {
         k[x] = 6;  // sprite sopra il getto: non lo interrompono
-      } else if ((spout && (l <= 1 || l == 5 || (spout == 3 && l == kLayerWater)) && (spout >= 2 || SpoutWaterBelow(x, y, w, cam_y))) || (j->stream && l == kLayerWater)) {
-        AddFallColor(fall_sum, g_pre[y * w + x]);  // getto della bocca: piccola cascata
+      } else if ((spout && (l <= 1 || l == 5 || (spout == 3 && l == kLayerWater)) && (spout >= 2 || SpoutWaterBelow(x, y, cam_y))) || (j->stream && l == kLayerWater)) {
+        AddFallColor(fall_sum, pre[x]);  // getto della bocca: piccola cascata
         n_fall++;
         k[x] = 2;
       } else if (outdoors && (l <= 1 || l == 5 || l == kLayerWater) && cell != kCellSky &&
                  AnimWaterPixel(x, y, cam_x, cam_y, ext)) {
         k[x] = 1, n_water++;  // onda animata della riva: acqua in ogni fase
-        g_fixed[y * w + x] = 1;
+        fixed[x] = 1;
       } else if (j->falls && (cell == kCellFall || cell == kCellFallEdge) && (sl == kLayerHud || sl == 4 || sl == 6)) {
         k[x] = 6;  // cuori, Link, nemici sopra la cascata: non la interrompono
-      } else if (j->falls && (cell == kCellFall || (cell == kCellFallEdge && IsFallEdgeColor(g_pre[y * w + x]))) && l != 0) {
-        AddFallColor(fall_sum, g_pre[y * w + x]);
+      } else if (j->falls && (cell == kCellFall || (cell == kCellFallEdge && IsFallEdgeColor(pre[x]))) && l != 0) {
+        AddFallColor(fall_sum, pre[x]);
         n_fall++;
         k[x] = 2;
       } else if (l == kLayerWater && (cell == kCellWater || cell == kCellShallow || cell == kCellUnknown)) {
         k[x] = 1, n_water++;
-      } else if (cell == kCellTrough && IsBluish(g_pre[y * w + x])) {
+      } else if (cell == kCellTrough && IsBluish(pre[x])) {
         k[x] = 1, n_water++;  // acqua delle vasche
       } else if (cell == kCellBridge || (!outdoors && l <= 1 && FloodBridgeAt(x - ext + cam_x, y + cam_y))) {
         k[x] = 0;  // ponte: l'acqua passa sotto, non e' una riva
@@ -1531,9 +1747,9 @@ static void ClassifyRows(void *ctx, int part, int y0, int y1) {
           for (int i = last + 1; i < x && ok; i++) {
             if (k[i] == 1)
               n_water--;
-            AddFallColor(fall_sum, g_pre[y * w + i]);
+            AddFallColor(fall_sum, pre[i]);
             n_fall++;
-            k[i] = 2, g_fixed[y * w + i] = 0;
+            k[i] = 2, fixed[i] = 0;
           }
         }
         last = x;
@@ -1545,74 +1761,15 @@ static void ClassifyRows(void *ctx, int part, int y0, int y1) {
     j->fall_sum[part][c] += fall_sum[c];
 }
 
-// Pixel che cambia di una casella animata della riva: nel Mondo Chiaro sono
-// le onde (azzurre o bianche), nel Mondo Oscuro la linea verde della riva che
-// si sposta sulla base nera della scogliera. Se in una fase dell'animazione
-// il pixel e' nero (molto piu' scuro dell'acqua, non dei suoi colori e non
-// azzurro) e' riva: prima diventava acqua e la riva si staccava dai sassi
-static bool AnimPixelWaterish(int x, int y, int cam_x, int cam_y, int ext) {
-  int px, py, a = AnimCellAt(x, y, cam_x, cam_y, ext, &px, &py);
-  if (a < 0)
-    return true;
-  int tile = a & 0x1f, pal = (a >> 10) & 7, s = 7 - px;
-  for (int ph = 0; ph < 3; ph++) {
-    int v = AnimTilePixel(ph, tile, py, s);
-    // trasparente: il colore di fondo
-    uint32 c = SnesColor(HdFx_RealBg(main_palette_buffer, v ? pal * 16 + v : 0));
-    if (HdFx_Luma(c) * 3 < g_water_min_luma * 2 && !IsNearWaterColor(c, 48) && !IsBluish(c))
-      return false;
-  }
-  return true;
-}
-
 // Small islands in the water (poles, rocks, plants; FindSmallIslands): their
 // cells, and those cells grown by one (the ring around them)
 static uint8 g_cell_own[kMaxCellsY][kMaxCellsX], g_cell_near1[kMaxCellsY][kMaxCellsX];
 static bool g_islands_valid;
-static int g_isl_w, g_isl_cam_x, g_isl_cam_y, g_isl_ext;
-
-// Pixel i of the screen in the ring around a small island (FindSmallIslands)
-static bool InIslandRing(int i) {
-  if (!g_islands_valid)
-    return false;
-  int cy, cx = CellXY(i % g_isl_w, i / g_isl_w, g_isl_cam_x, g_isl_cam_y, g_isl_ext, &cy);
-  return cx >= 0 && cy >= 0 && cx < kMaxCellsX && cy < kMaxCellsY && g_cell_near1[cy][cx];
-}
-
-typedef struct AnimShoreJob {
-  int w, cam_x, cam_y, ext;
-} AnimShoreJob;
-
-// righe y0-y1 (in parallelo: ogni pixel guarda solo se stesso e le tabelle)
-static void AnimShoreRows(void *ctx, int part, int y0, int y1) {
-  const AnimShoreJob *j = (const AnimShoreJob *)ctx;
-  int w = j->w;
-  for (int y = y0; y < y1; y++)
-    for (int x = 0; x < w; x++) {
-      int i = y * w + x;
-      if (!g_fixed[i] || g_kind[i] != 1)
-        continue;
-      // the animated ring around rocks and poles stays water, as in the
-      // Light World: the foam starts from the rock (it kept the SNES ring
-      // with its green line and the foam started further out)
-      if (InIslandRing(i))
-        continue;
-      if (!AnimPixelWaterish(x, y, j->cam_x, j->cam_y, j->ext))
-        g_kind[i] = 3, g_fixed[i] = 0;
-    }
-}
-
-static void AnimShorePixels(int w, int h, int cam_x, int cam_y, int ext) {
-  if (!g_num_water_colors)
-    return;
-  AnimShoreJob j = { w, cam_x, cam_y, ext };
-  HdPar_For(AnimShoreRows, &j, h);
-}
 
 // Mondo Oscuro: la riva e' la base nera della scogliera con le linee verdi
 // animate dello SNES. Nel Mondo Chiaro le onde diventano acqua con la schiuma
 // bianca, qui restavano le linee originali: la fascia diventa acqua
-// (DarkShoreToWater) e la schiuma e' la stessa, ma nera (PaintWaterRows)
+// (DarkShoreToWater) e la schiuma e' la stessa, ma nera (PaintWaterRow)
 // Tutto per caselle calcolato una volta per frame (maschere separabili) e i
 // pixel in parallelo: prima ogni pixel guardava piu' caselle e il Mondo
 // Oscuro costava 2 ms in piu' di una scena uguale del Mondo Chiaro
@@ -1621,81 +1778,81 @@ static uint32 g_cell_dark[kMaxCellsY][kMaxCellsX];      // colore piu' scuro del
 
 static int ShoreCellOf(int x, int y, int cam_x, int cam_y, int ext) {
   int cy, cx = CellXY(x, y, cam_x, cam_y, ext, &cy);
-  if (cx < 0 || cy < 0 || cx >= kMaxCellsX || cy >= kMaxCellsY)
+  if (cx < 0 || cy < 0 || cx >= g_ncx || cy >= g_ncy)
     return -1;
   return g_cell_shore[cy][cx];
 }
 
-// v[y][x] = 1 se src ha un 1 nel quadrato di lato 2r+1 (in due passi)
-static void DilateCells(uint8 dst[kMaxCellsY][kMaxCellsX], uint8 src[kMaxCellsY][kMaxCellsX], int r) {
-  static uint8 tmp[kMaxCellsY][kMaxCellsX];
-  for (int cy = 0; cy < kMaxCellsY; cy++)
-    for (int cx = 0; cx < kMaxCellsX; cx++) {
-      uint8 v = 0;
-      for (int dx = -r; dx <= r && !v; dx++) {
-        int xx = cx + dx;
-        v = xx >= 0 && xx < kMaxCellsX && src[cy][xx];
-      }
-      tmp[cy][cx] = v;
-    }
-  for (int cy = 0; cy < kMaxCellsY; cy++)
-    for (int cx = 0; cx < kMaxCellsX; cx++) {
-      uint8 v = 0;
-      for (int dy = -r; dy <= r && !v; dy++) {
-        int yy = cy + dy;
-        v = yy >= 0 && yy < kMaxCellsY && tmp[yy][cx];
-      }
-      dst[cy][cx] = v;
-    }
+// The cells of a row also where another row has a 1
+static void AddCells(uint8 *__restrict dst, const uint8 *__restrict src, int n) {
+  for (int k = 0; k < n; k++)
+    dst[k] |= src[k];
 }
 
-typedef struct DarkJob {
-  int w, h, cam_x, cam_y, ext, mode;
-  uint32 band;
-  bool have_band;
-} DarkJob;
+// dst[y][x] = 1 se src (0 o 1) ha un 1 nel quadrato di lato 2r+1 (in due passi)
+static void DilateCells(uint8 dst[kMaxCellsY][kMaxCellsX], uint8 src[kMaxCellsY][kMaxCellsX], int r) {
+  static uint8 tmp[kMaxCellsY][kMaxCellsX];
+  for (int cy = 0; cy < g_ncy; cy++) {
+    memcpy(tmp[cy], src[cy], g_ncx);
+    for (int d = 1; d <= r; d++) {
+      AddCells(tmp[cy], src[cy] + d, g_ncx - d);
+      AddCells(tmp[cy] + d, src[cy], g_ncx - d);
+    }
+  }
+  for (int cy = 0; cy < g_ncy; cy++) {
+    memcpy(dst[cy], tmp[cy], g_ncx);
+    for (int yy = IntMax(cy - r, 0); yy <= IntMin(cy + r, g_ncy - 1); yy++)
+      if (yy != cy)
+        AddCells(dst[cy], tmp[yy], g_ncx);
+  }
+}
 
 static void FindSmallIslands(void) {
   // per caselle e non per pixel: le caselle arrivano kCellMargin oltre lo
   // schermo, un palo tagliato dal bordo dello schermo resta un palo (prima,
   // toccando il bordo, sembrava terra grande e perdeva l'anello)
-  enum { kSmallCells = 16 };
-  static uint8 seen[kMaxCellsY][kMaxCellsX];
-  static int16 st[kMaxCellsY * kMaxCellsX];
-  memset(seen, 0, sizeof(seen));
-  memset(g_cell_own, 0, sizeof(g_cell_own));
-#define LAND(cy, cx) (g_cells[cy][cx] != kCellWater && g_cells[cy][cx] != kCellShallow)
-  for (int sy = 0; sy < kMaxCellsY; sy++)
-    for (int sx = 0; sx < kMaxCellsX; sx++) {
-      if (seen[sy][sx] || !LAND(sy, sx))
+  enum { kSmallCells = 16, kSide = kMaxCellsX + 2 };
+  // land still to look at, with a margin of nothing around: 2 = big for sure.
+  // Fuori dalla mappa nota o sul bordo della griglia: non si sa, e' terra
+  static uint8 land[(kMaxCellsY + 2) * kSide];
+  static int32 st[kMaxCellsY * kMaxCellsX];
+  for (int cy = 0; cy < g_ncy; cy++) {
+    uint8 *l = land + (cy + 1) * kSide + 1;
+    for (int cx = 0; cx < g_ncx; cx++)
+      l[cx] = IsWaterCell(g_cells[cy][cx]) ? 0 : g_cells[cy][cx] == kCellUnknown ? 2 : 1;
+    l[-1] = l[g_ncx] = 0;
+    for (int cx = 0; cx < g_ncx; cx += cy == 0 || cy == g_ncy - 1 ? 1 : g_ncx - 1)
+      l[cx] = l[cx] ? 2 : 0;
+    memset(g_cell_own[cy], 0, g_ncx);
+  }
+  memset(land + (g_ncy + 1) * kSide, 0, kSide);
+  for (int sy = 0; sy < g_ncy; sy++)
+    for (int sx = 0; sx < g_ncx; sx++) {
+      int p = (sy + 1) * kSide + sx + 1, top = 0;
+      if (!land[p])
         continue;
-      int top = 0, head = 0;
-      bool big = false;
-      st[top++] = (int16)(sy * kMaxCellsX + sx), seen[sy][sx] = 1;
-      while (head < top) {
-        int p = st[head++], cy = p / kMaxCellsX, cx = p % kMaxCellsX;
-        // fuori dalla mappa nota o sul bordo della griglia: non si sa, e' terra
-        if (g_cells[cy][cx] == kCellUnknown || cy == 0 || cx == 0 || cy == kMaxCellsY - 1 || cx == kMaxCellsX - 1)
-          big = true;
-        static const int8 d[4][2] = { { 0, -1 }, { 0, 1 }, { -1, 0 }, { 1, 0 } };
+      bool big = land[p] == 2;
+      st[top++] = p, land[p] = 0;
+      for (int head = 0; head < top; head++) {
+        p = st[head];
+        int q[4] = { p - 1, p + 1, p - kSide, p + kSide };
         for (int k = 0; k < 4; k++) {
-          int yy = cy + d[k][0], xx = cx + d[k][1];
-          if (yy < 0 || xx < 0 || yy >= kMaxCellsY || xx >= kMaxCellsX || seen[yy][xx] || !LAND(yy, xx))
+          if (!land[q[k]])
             continue;
-          seen[yy][xx] = 1, st[top++] = (int16)(yy * kMaxCellsX + xx);
+          big |= land[q[k]] == 2;
+          land[q[k]] = 0, st[top++] = q[k];
         }
       }
       if (big || top > kSmallCells)
         continue;
       for (int j = 0; j < top; j++)
-        g_cell_own[st[j] / kMaxCellsX][st[j] % kMaxCellsX] = 1;
+        g_cell_own[st[j] / kSide - 1][st[j] % kSide - 1] = 1;
     }
-#undef LAND
   // the rocks in the water (cells 0x1e1 above and 0x1cf below, palette 7; in
   // the swamp they look like stumps) are islands even when they touch each
   // other (circle of rocks)
-  for (int cy = 0; cy < kMaxCellsY; cy++)
-    for (int cx = 0; cx < kMaxCellsX; cx++) {
+  for (int cy = 0; cy < g_ncy; cy++)
+    for (int cx = 0; cx < g_ncx; cx++) {
       if (HdWater_IsRockEntry(g_cell_entry[cy][cx]))
         g_cell_own[cy][cx] = 1;
     }
@@ -1765,8 +1922,8 @@ static bool IsShoreAnimColor(uint32 c) {
 // usate da DarkShoreToWater
 static void MarkDarkShoreCells(void) {
   static uint8 anim[kMaxCellsY][kMaxCellsX], near_anim[kMaxCellsY][kMaxCellsX];
-  for (int cy = 0; cy < kMaxCellsY; cy++)
-    for (int cx = 0; cx < kMaxCellsX; cx++)
+  for (int cy = 0; cy < g_ncy; cy++)
+    for (int cx = 0; cx < g_ncx; cx++)
       anim[cy][cx] = g_cell_anim[cy][cx] >= 0;
   DilateCells(near_anim, anim, 2);
   // A shore strip keeps going along touching shore cells with the same
@@ -1775,15 +1932,15 @@ static void MarkDarkShoreCells(void) {
   // beside it) kept its original green lines in its lower part
   for (bool grew = true; grew;) {
     grew = false;
-    for (int cy = 0; cy < kMaxCellsY; cy++)
-      for (int cx = 0; cx < kMaxCellsX; cx++) {
+    for (int cy = 0; cy < g_ncy; cy++)
+      for (int cx = 0; cx < g_ncx; cx++) {
         int a = g_cell_shore[cy][cx];
         if (a < 0 || near_anim[cy][cx])
           continue;
         static const int8 kDir[4][2] = { { 0, -1 }, { 0, 1 }, { -1, 0 }, { 1, 0 } };
         for (int k = 0; k < 4; k++) {
           int y = cy + kDir[k][1], x = cx + kDir[k][0];
-          if (y >= 0 && x >= 0 && y < kMaxCellsY && x < kMaxCellsX && near_anim[y][x] && g_cell_shore[y][x] >= 0 &&
+          if (y >= 0 && x >= 0 && y < g_ncy && x < g_ncx && near_anim[y][x] && g_cell_shore[y][x] >= 0 &&
               (g_cell_shore[y][x] & 0x1c00) == (a & 0x1c00)) {
             near_anim[cy][cx] = 1, grew = true;
             break;
@@ -1796,8 +1953,8 @@ static void MarkDarkShoreCells(void) {
   static uint8 known[256];
   memset(known, 0, sizeof(known));
   g_num_shore_colors = 0;
-  for (int cy = 0; cy < kMaxCellsY; cy++)
-    for (int cx = 0; cx < kMaxCellsX; cx++) {
+  for (int cy = 0; cy < g_ncy; cy++)
+    for (int cx = 0; cx < g_ncx; cx++) {
       if (!near_anim[cy][cx])
         g_cell_shore[cy][cx] = -1;
       int a = g_cell_shore[cy][cx];
@@ -1808,11 +1965,290 @@ static void MarkDarkShoreCells(void) {
         cache[key] = AnimCellDarkest(a), known[key] = 1, AddAnimCellColors(a);
       g_cell_dark[cy][cx] = cache[key];
     }
-  for (int cy = 0; cy < kMaxCellsY; cy++)
-    for (int cx = 0; cx < kMaxCellsX; cx++)
-      g_cell_border[cy][cx] = g_cell_shore[cy][cx] >= 0 || (cy > 0 && g_cell_shore[cy - 1][cx] >= 0) ||
-                              (cy < kMaxCellsY - 1 && g_cell_shore[cy + 1][cx] >= 0) ||
-                              (cx > 0 && g_cell_shore[cy][cx - 1] >= 0) || (cx < kMaxCellsX - 1 && g_cell_shore[cy][cx + 1] >= 0);
+  // the cells of the shore and the 4 beside each
+  for (int cy = 0; cy < g_ncy; cy++)
+    for (int cx = 0; cx < g_ncx; cx++)
+      anim[cy][cx] = g_cell_shore[cy][cx] >= 0;
+  for (int cy = 0; cy < g_ncy; cy++) {
+    uint8 *border = g_cell_border[cy];
+    memcpy(border, anim[cy], g_ncx);
+    AddCells(border, anim[cy] + 1, g_ncx - 1), AddCells(border + 1, anim[cy], g_ncx - 1);
+    if (cy > 0)
+      AddCells(border, anim[cy - 1], g_ncx);
+    if (cy < g_ncy - 1)
+      AddCells(border, anim[cy + 1], g_ncx);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The steps of the shore. Each one acts on few pixels: CollectSpots finds them
+// going over the whole picture in groups, the step looks at those only
+
+// What the steps ask about the colour of a pixel, all in one byte: the colours
+// on the screen are few, each one is looked at once per frame
+enum {
+  kLook_Water = 1,      // close to a colour of the water (tolerance 24)
+  kLook_WaterFar = 2,   // the same with tolerance 48
+  kLook_WaterTol = 4,   // the same with the tolerance of ShorePixels
+  kLook_Bluish = 8,
+  kLook_ShoreGreen = 16,  // Dark World: greens of the animated shore cells
+  kLook_ShoreBlack = 32,  // and the black of their band
+  kLook_BrightGreen = 64,
+  kLook_Ring = 128,     // (of the place, not of the colour) InIslandRing
+};
+
+typedef struct LookJob {
+  int tol;
+  bool dark_shore, have_band;
+  uint32 band;
+} LookJob;
+
+// Light green pixel of the shore (DarkShoreToWater)
+static inline bool IsBrightGreen(uint32 c) {
+  int r = c >> 16 & 0xff, g = c >> 8 & 0xff, b = c & 0xff;
+  return g >= r + 60 && g >= b + 16;
+}
+
+static uint8 LookOfColor(const LookJob *j, uint32 c) {
+  int v = 0;
+  if (IsNearWaterColor(c, 24)) v |= kLook_Water;
+  if (IsNearWaterColor(c, 48)) v |= kLook_WaterFar;
+  if (IsNearWaterColor(c, j->tol)) v |= kLook_WaterTol;
+  if (IsBluish(c)) v |= kLook_Bluish;
+  if (j->dark_shore) {
+    int r = c >> 16 & 0xff, g = c >> 8 & 0xff, b = c & 0xff;
+    if (g >= r + 8 && g >= b && IsShoreAnimColor(c)) v |= kLook_ShoreGreen;
+    if (j->have_band && abs(r - (int)(j->band >> 16 & 0xff)) <= 6 && abs(g - (int)(j->band >> 8 & 0xff)) <= 6 &&
+        abs(b - (int)(j->band & 0xff)) <= 6) v |= kLook_ShoreBlack;
+    if (IsBrightGreen(c)) v |= kLook_BrightGreen;
+  }
+  return (uint8)v;
+}
+
+// g_look of the wet squares. The colours do not change any more after the first
+// FillSpriteHoles
+static void MarkColors(int w, int h, const LookJob *j) {
+  static uint32 key[512];
+  static uint8 look[512];
+  memset(key, 0xff, sizeof(key));  // (no colour has 0xff on top)
+  for (int y = 0; y < h; y++)
+    for (int x0, x1 = 0; NextWet(y, w, &x0, &x1);) {
+      const uint32 *pre = g_pre + y * g_stride;
+      uint8 *dst = g_look + y * g_stride;
+      uint32 last = 0xffffffff;
+      uint8 v = 0;
+      for (int x = x0; x < x1; x++) {
+        uint32 c = pre[x] & 0xffffff;
+        if (c != last) {
+          uint32 hash = ColorHash(c);
+          if (key[hash] != c)
+            key[hash] = c, look[hash] = LookOfColor(j, c);
+          last = c, v = look[hash];
+        }
+        dst[x] = v;
+      }
+    }
+}
+
+// Small islands in the water (poles, rocks, plants; FindSmallIslands): their
+// cells, and those cells grown by one (the ring around them)
+static void MarkIslandRings(int w, int h, int cam_x, int cam_y, int ext) {
+  int left = ((cam_x - ext) & ~7) - (cam_x - ext) - kCellMargin * 8, top = (cam_y & ~7) - cam_y - kCellMargin * 8;
+  for (int cy = 0; cy < g_ncy; cy++)
+    for (int cx = 0; cx < g_ncx; cx++) {
+      if (!g_cell_near1[cy][cx])
+        continue;
+      int x0 = left + cx * 8, y0 = top + cy * 8;
+      for (int y = IntMax(y0, 0); y < IntMin(y0 + 8, h); y++)
+        for (int x = IntMax(x0, 0); x < IntMin(x0 + 8, w); x++)
+          g_look[y * g_stride + x] |= kLook_Ring;
+    }
+}
+
+enum {
+  kSpot_Wave,       // animated wave outside the rings of the islands
+  kSpot_ShoreLine,  // water by the shore with the colour of something else
+  kSpot_ByFarColor, // shore beside water with a colour far from the water's
+  kSpot_NearWater,  // shore near the water with a colour of the water
+  kSpot_Bluish,     // blue shore beside the water
+  kSpot_ByWater,    // shore beside the water
+  kSpot_ShoreDark,  // shore with the green or the black of the Dark World's
+  kSpot_ShoreGreen,
+  kSpot_BrightGreen,
+  kSpot_Ring,       // shore in the rings of the islands
+  kSpot_Sprite,     // water with a sprite over it
+};
+
+typedef struct SpotJob {
+  int what;
+  int nearness;  // least g_near (kSpot_ShoreLine, kSpot_NearWater)
+  int look;      // colours to leave out (kSpot_ShoreLine) or to take (kSpot_NearWater)
+} SpotJob;
+
+// Water that GrowShore turns into shore: colour far from the water's
+static inline Group FarFromWater(int i) {
+  Group water = GroupAnd(GroupIs(g_kind + i, 1), GroupIs(g_fixed + i, 0));
+  return GroupAndNot(water, GroupHas(g_look + i, kLook_WaterFar | kLook_Bluish | kLook_Ring));
+}
+
+static inline Group TouchesWater(int i) {
+  const uint8 *k = g_kind + i;
+  return GroupOr(GroupOr(GroupIs(k - 1, 1), GroupIs(k + 1, 1)), GroupOr(GroupIs(k - g_stride, 1), GroupIs(k + g_stride, 1)));
+}
+
+static inline Group SpotsAt(const SpotJob *j, int i) {
+  Group land = GroupIs(g_kind + i, 3), water = GroupIs(g_kind + i, 1);
+  const uint8 *look = g_look + i;
+  switch (j->what) {
+  case kSpot_Wave: return GroupAnd(water, GroupAndNot(GroupHas(g_fixed + i, 1), GroupHas(look, kLook_Ring)));
+  case kSpot_ShoreLine:
+    return GroupAnd(GroupAnd(water, GroupIs(g_fixed + i, 0)),
+                    GroupAndNot(GroupAtLeast(g_near + i, j->nearness), GroupHas(look, j->look)));
+  case kSpot_ByFarColor:
+    return GroupAnd(land, GroupOr(GroupOr(FarFromWater(i - 1), FarFromWater(i + 1)),
+                                  GroupOr(FarFromWater(i - g_stride), FarFromWater(i + g_stride))));
+  case kSpot_NearWater: return GroupAnd(land, GroupAnd(GroupAtLeast(g_near + i, j->nearness), GroupHas(look, j->look)));
+  case kSpot_Bluish: return GroupAnd(GroupAnd(land, GroupHas(look, kLook_Bluish)), TouchesWater(i));
+  case kSpot_ByWater: return GroupAnd(land, TouchesWater(i));
+  case kSpot_ShoreDark: return GroupAnd(land, GroupHas(look, kLook_ShoreGreen | kLook_ShoreBlack));
+  case kSpot_ShoreGreen: return GroupAnd(land, GroupHas(look, kLook_ShoreGreen));
+  case kSpot_BrightGreen: return GroupAnd(land, GroupHas(look, kLook_BrightGreen));
+  case kSpot_Ring: return GroupAnd(land, GroupHas(look, kLook_Ring));
+  default: return GroupAnd(water, GroupOr(GroupHas(g_spr + i, 3), GroupSpriteLayer(g_pre + i)));
+  }
+}
+
+// Some land beside some water: false in most groups
+static inline bool IsShoreGroup(int i) {
+  return GroupBits(GroupAnd(GroupIs(g_kind + i, 3), TouchesWater(i))) != 0;
+}
+
+// The pixels asked for, in the order of the picture, in list; how many they are
+static int CollectSpotsOf(const SpotJob *j, int w, int h, uint32 *list) {
+  int n = 0, what = j->what;
+  int kind = what == kSpot_Wave || what == kSpot_ShoreLine || what == kSpot_Sprite ? 1 : 3;
+  bool beside_water = what == kSpot_ByFarColor || what == kSpot_Bluish || what == kSpot_ByWater;
+  for (int y = 0; y < h; y++)
+    for (int x0, x1 = 0; NextWet(y, w, &x0, &x1);)
+      for (int x = x0; x < x1; x += kGroup) {
+        int i = y * g_stride + x;
+        if (beside_water ? !IsShoreGroup(i) : !GroupBits(GroupIs(g_kind + i, kind)))
+          continue;
+        for (unsigned m = GroupBits(SpotsAt(j, i)); m; m &= m - 1)
+          list[n++] = i + LowestBit(m);
+      }
+  return n;
+}
+
+static int CollectSpots(int what, int w, int h, uint32 *list) {
+  SpotJob j = { what };
+  return CollectSpotsOf(&j, w, h, list);
+}
+
+static inline void MakeWater(int i) {
+  g_kind[i] = 1, g_depth[i] = 0;
+}
+
+static inline bool BesideWater(int i) {
+  return g_kind[i - 1] == 1 || g_kind[i + 1] == 1 || g_kind[i - g_stride] == 1 || g_kind[i + g_stride] == 1;
+}
+
+// The pixels of the list beside the water become water, all together
+static void GrowInto(const uint32 *list, int n, uint32 *grown) {
+  int top = 0;
+  for (int k = 0; k < n; k++)
+    if (g_kind[list[k]] == 3 && BesideWater(list[k]))
+      grown[top++] = list[k];
+  for (int k = 0; k < top; k++)
+    MakeWater(grown[k]);
+}
+
+// I pezzetti di riva piccoli (meno di 24 pixel) che toccano l'acqua sono
+// acqua: i pixel scuri delle onde animate dello SNES sul bordo della riva
+// facevano dei cerchietti di schiuma. Sassi e pali sono molto piu' grandi.
+static void FillSmallIslands(int w, int h) {
+  enum { kSmallIsland = 24 };
+  int n = CollectSpots(kSpot_ByWater, w, h, g_queue);
+  uint32 *seen = g_queue + n;  // all the pixels looked at
+  int total = 0;
+  for (int s = 0; s < n; s++) {
+    // si parte solo dalla riva attaccata all'acqua e ci si ferma appena il
+    // pezzo e' grande o tocca un pezzo grande gia' visto: sulla terra
+    // lontana non si fa niente
+    int i = g_queue[s];
+    if (g_kind[i] != 3)
+      continue;
+    uint32 *st = seen + total;
+    int top = 0, head = 0;
+    bool water = false, big = false;
+    st[top++] = i, g_kind[i] = 4;
+    while (head < top && !big) {
+      int p = st[head++], q[4] = { p - 1, p + 1, p - g_stride, p + g_stride };
+      for (int j = 0; j < 4; j++) {
+        uint8 k = g_kind[q[j]];
+        if (k == 3) {
+          g_kind[q[j]] = 4, st[top++] = q[j];
+          if (top >= kSmallIsland)
+            big = true;
+        } else if (k == 1) {
+          water = true;
+        } else if (k == 5) {
+          big = true;
+        }
+      }
+    }
+    if (water && !big) {
+      for (int j = 0; j < top; j++)
+        MakeWater(st[j]);
+    } else {
+      for (int j = 0; j < top; j++)
+        g_kind[st[j]] = 5;
+      total += top;
+    }
+  }
+  for (int k = 0; k < total; k++)
+    g_kind[seen[k]] = 3;
+}
+
+// Pixel che cambia di una casella animata della riva: nel Mondo Chiaro sono
+// le onde (azzurre o bianche), nel Mondo Oscuro la linea verde della riva che
+// si sposta sulla base nera della scogliera. Se in una fase dell'animazione
+// il pixel e' nero (molto piu' scuro dell'acqua, non dei suoi colori e non
+// azzurro) e' riva: prima diventava acqua e la riva si staccava dai sassi
+// The black pixels of a tile with a palette, a byte per row, bit 7 = the left
+static void BlackWavePixels(int tile, int pal, uint8 black[8]) {
+  for (int py = 0; py < 8; py++) {
+    black[py] = 0;
+    for (int s = 0; s < 8; s++)
+      for (int ph = 0; ph < 3; ph++) {
+        int v = AnimTilePixel(ph, tile, py, s);
+        // trasparente: il colore di fondo
+        uint32 c = SnesColor(HdFx_RealBg(main_palette_buffer, v ? pal * 16 + v : 0));
+        if (HdFx_Luma(c) * 3 < g_water_min_luma * 2 && !IsNearWaterColor(c, 48) && !IsBluish(c))
+          black[py] |= 1 << s;
+      }
+  }
+}
+
+static void AnimShorePixels(int w, int h, int cam_x, int cam_y, int ext) {
+  if (!g_num_water_colors)
+    return;
+  // the animated ring around rocks and poles stays water, as in the
+  // Light World: the foam starts from the rock (it kept the SNES ring
+  // with its green line and the foam started further out)
+  static uint8 black[256][8], known[256];
+  memset(known, 0, sizeof(known));
+  int n = CollectSpots(kSpot_Wave, w, h, g_queue);
+  for (int k = 0; k < n; k++) {
+    int i = g_queue[k], px, py, a = AnimCellAt(i % g_stride, i / g_stride, cam_x, cam_y, ext, &px, &py);
+    if (a < 0)
+      continue;
+    int tile = a & 0x1f, pal = a >> 10 & 7, key = pal << 5 | tile;
+    if (!known[key])
+      BlackWavePixels(tile, pal, black[key]), known[key] = 1;
+    if (black[key][py] >> (7 - px) & 1)
+      g_kind[i] = 3, g_fixed[i] = 0;
+  }
 }
 
 // Nel Mondo Chiaro la fascia delle caselle animate della riva diventa acqua
@@ -1825,129 +2261,74 @@ static void MarkDarkShoreCells(void) {
 // Verde chiaro e nero fino a una casella piu' in la' della riva, l'oliva solo
 // a 2 pixel. L'anello verde dei pali resta quello del gioco originale
 // (richiesta dell'utente): i suoi pixel non arrivano qui (g_kind 0x43)
-static void DarkShoreRows(void *ctx, int part, int y0, int y1) {
-  const DarkJob *j = (const DarkJob *)ctx;
-  int w = j->w, cam_x = j->cam_x, cam_y = j->cam_y, ext = j->ext;
-  uint32 band = j->band;
-  for (int y = y0; y < y1; y++)
-    for (int x = 0; x < w; x++) {
-      int i = y * w + x;
-      if (g_kind[i] != 3)
-        continue;
-      uint32 c = g_pre[i];
-      int r = c >> 16 & 0xff, g = c >> 8 & 0xff, b = c & 0xff;
-      bool green = g >= r + 8 && g >= b && IsShoreAnimColor(c);
-      bool black = j->have_band && abs(r - (int)(band >> 16 & 0xff)) <= 6 && abs(g - (int)(band >> 8 & 0xff)) <= 6 &&
-                   abs(b - (int)(band & 0xff)) <= 6;
-      if (!green && !black)
-        continue;  // la terra si scarta qui, senza guardare le caselle
-      int cy, cx = CellXY(x, y, cam_x, cam_y, ext, &cy);
-      if (cx < 0 || cy < 0 || cx >= kMaxCellsX || cy >= kMaxCellsY)
-        continue;
-      bool border = g_cell_border[cy][cx];
-      if (black || g >= r + 40) {
-        if (!border)
-          continue;
-      } else if (ShoreCellOf(x, y, cam_x, cam_y, ext) < 0 && ShoreCellOf(x, y + 2, cam_x, cam_y, ext) < 0 &&
-                 ShoreCellOf(x, y - 2, cam_x, cam_y, ext) < 0 && ShoreCellOf(x + 2, y, cam_x, cam_y, ext) < 0 &&
-                 ShoreCellOf(x - 2, y, cam_x, cam_y, ext) < 0) {
-        continue;
-      }
-      g_kind[i] = 1, g_fixed[i] = 1, g_depth[i] = 0;
-    }
-}
+static uint32 g_last_band;  // black of the band, kept from the last view with animated tiles
+static bool g_have_band;
 
-// le onde chiare dell'acqua bassa contro la sabbia: nel Mondo Chiaro sono
-// azzurre e diventano acqua (GrowBluishWater), qui sono verdi e restavano
-// riva, una colonna chiara fra la sabbia e la schiuma. I pixel verdi del
-// layer dell'acqua attaccati all'acqua, fino a 3 pixel, sono acqua
-// mode 0: segna (4), mode 1: 4 -> acqua
-static void GrowGreenRows(void *ctx, int part, int y0, int y1) {
-  const DarkJob *j = (const DarkJob *)ctx;
-  int w = j->w, h = j->h;
-  for (int y = y0; y < y1; y++)
-    for (int x = 0; x < w; x++) {
-      int i = y * w + x;
-      if (j->mode == 1) {
-        if (g_kind[i] == 4)
-          g_kind[i] = 1, g_depth[i] = 0;
-        continue;
-      }
-      if (g_kind[i] != 3 || (g_pre[i] >> 24) != kLayerWater)
-        continue;
-      uint32 c = g_pre[i];
-      int r = c >> 16 & 0xff, g = c >> 8 & 0xff, b = c & 0xff;
-      if (g < r + 8 || g < b || !IsShoreAnimColor(c))
-        continue;
-      if ((x > 0 && g_kind[i - 1] == 1) || (x < w - 1 && g_kind[i + 1] == 1) ||
-          (y > 0 && g_kind[i - w] == 1) || (y < h - 1 && g_kind[i + w] == 1))
-        g_kind[i] = 4;
-    }
-}
-
-static void DarkShoreToWater(int w, int h, int cam_x, int cam_y, int ext) {
-  // il nero della fascia: il piu' scuro fra le caselle animate d'acqua
-  // (alcune sono tutte acqua, senza la base nera); senza caselle animate
-  // nella vista quello dell'ultima volta (in mezzo al lago coi pali)
-  static uint32 last_band;
-  static bool have_last;
-  uint32 band = last_band;
-  bool have_band = have_last;
+// il nero della fascia: il piu' scuro fra le caselle animate d'acqua
+// (alcune sono tutte acqua, senza la base nera); senza caselle animate
+// nella vista quello dell'ultima volta (in mezzo al lago coi pali)
+static void FindShoreBand(void) {
   int band_sum = 1 << 30;
-  for (int cy = 0; cy < kMaxCellsY; cy++)
-    for (int cx = 0; cx < kMaxCellsX; cx++) {
+  for (int cy = 0; cy < g_ncy; cy++)
+    for (int cx = 0; cx < g_ncx; cx++) {
       if (g_cell_anim[cy][cx] < 0 || g_cell_shore[cy][cx] < 0)
         continue;
       uint32 d = g_cell_dark[cy][cx];
       int s = (d >> 16 & 0xff) + (d >> 8 & 0xff) + (d & 0xff);
       if (s < band_sum)
-        band_sum = s, band = d, have_band = true;
+        band_sum = s, g_last_band = d, g_have_band = true;
     }
-  last_band = band, have_last = have_band;
-  DarkJob j = { w, h, cam_x, cam_y, ext, 0, band, have_band };
-  HdPar_For(DarkShoreRows, &j, h);
-  for (int step = 0; step < 3; step++) {
-    j.mode = 0;
-    HdPar_For(GrowGreenRows, &j, h);
-    j.mode = 1;
-    HdPar_For(GrowGreenRows, &j, h);
+}
+
+static void DarkShoreToWater(int w, int h, int cam_x, int cam_y, int ext) {
+  int n = CollectSpots(kSpot_ShoreDark, w, h, g_queue);
+  for (int k = 0; k < n; k++) {
+    int i = g_queue[k], x = i % g_stride, y = i / g_stride;
+    uint32 c = g_pre[i];
+    int cy, cx = CellXY(x, y, cam_x, cam_y, ext, &cy);
+    if (cx < 0 || cy < 0 || cx >= g_ncx || cy >= g_ncy)
+      continue;
+    if ((g_look[i] & kLook_ShoreBlack) || (int)(c >> 8 & 0xff) >= (int)(c >> 16 & 0xff) + 40) {
+      if (!g_cell_border[cy][cx])
+        continue;
+    } else if (ShoreCellOf(x, y, cam_x, cam_y, ext) < 0 && ShoreCellOf(x, y + 2, cam_x, cam_y, ext) < 0 &&
+               ShoreCellOf(x, y - 2, cam_x, cam_y, ext) < 0 && ShoreCellOf(x + 2, y, cam_x, cam_y, ext) < 0 &&
+               ShoreCellOf(x - 2, y, cam_x, cam_y, ext) < 0) {
+      continue;
+    }
+    MakeWater(i), g_fixed[i] = 1;
   }
+  // le onde chiare dell'acqua bassa contro la sabbia: nel Mondo Chiaro sono
+  // azzurre e diventano acqua (GrowBluishWater), qui sono verdi e restavano
+  // riva, una colonna chiara fra la sabbia e la schiuma. I pixel verdi del
+  // layer dell'acqua attaccati all'acqua, fino a 3 pixel, sono acqua
+  n = CollectSpots(kSpot_ShoreGreen, w, h, g_queue);
+  int top = 0;
+  for (int k = 0; k < n; k++)
+    if (g_pre[g_queue[k]] >> 24 == kLayerWater)
+      g_queue[top++] = g_queue[k];
+  for (int step = 0; step < 3 && top; step++)
+    GrowInto(g_queue, top, g_queue + top);
   // Ponds with plain (not animated) shore cells, such as the one beside the
   // dam in area 0x7b: the bright green highlight drawn inside the black
   // outline stayed the original pixel art, scattered dots over the black
   // foam (in the Light World the same pale dots blend into the white foam).
   // Bright green pixels touching the water, up to 2 pixels, are water too
-  for (int step = 0; step < 2; step++) {
-    int n = w * h, top = 0;
-    uint32 *q = g_sum2;
-    for (int i = 0; i < n; i++) {
-      if (g_kind[i] != 3)
-        continue;
-      uint32 c = g_pre[i];
-      int r = c >> 16 & 0xff, g = c >> 8 & 0xff, b = c & 0xff;
-      if (g < r + 60 || g < b + 16)
-        continue;
-      int x = i % w;
-      if ((x > 0 && g_kind[i - 1] == 1) || (x < w - 1 && g_kind[i + 1] == 1) ||
-          (i >= w && g_kind[i - w] == 1) || (i + w < n && g_kind[i + w] == 1))
-        q[top++] = i;
-    }
-    for (int k = 0; k < top; k++)
-      g_kind[q[k]] = 1, g_depth[q[k]] = 0;
-  }
+  n = CollectSpots(kSpot_BrightGreen, w, h, g_queue);
+  for (int step = 0; step < 2 && n; step++)
+    GrowInto(g_queue, n, g_queue + n);
   // around rocks and poles the ripple drawn in their own cells (the black of
   // the band, the green line) is water too, as the white ripple of the Light
   // World: the foam starts from the rock
-  int br = band >> 16 & 0xff, bg = band >> 8 & 0xff, bb = band & 0xff;
-  for (int i = 0; i < w * h; i++) {
-    if (g_kind[i] != 3 || !InIslandRing(i))
-      continue;
+  n = CollectSpots(kSpot_Ring, w, h, g_queue);
+  int br = g_last_band >> 16 & 0xff, bg = g_last_band >> 8 & 0xff, bb = g_last_band & 0xff;
+  for (int k = 0; k < n; k++) {
+    int i = g_queue[k];
     uint32 c = g_pre[i];
     int r = c >> 16 & 0xff, g = c >> 8 & 0xff, b = c & 0xff;
-    bool black = have_band && abs(r - br) + abs(g - bg) + abs(b - bb) <= 12;
-    bool green = g >= r + 40 && g >= b && IsShoreAnimColor(c);
-    if (black || green)
-      g_kind[i] = 1, g_depth[i] = 0;
+    bool black = g_have_band && abs(r - br) + abs(g - bg) + abs(b - bb) <= 12;
+    if (black || (g >= r + 40 && (g_look[i] & kLook_ShoreGreen)))
+      MakeWater(i);
   }
 }
 
@@ -1997,26 +2378,26 @@ static bool DungeonWaterUnderSprite(int x, int y, int ext) {
 // e' acqua o terreno come la casella (ClassifyRows). Prima i colori dello
 // sprite contavano: un soldato blu nella palude diventava acqua e veniva
 // ridipinto, e attorno a chi stava nell'acqua c'era la schiuma della riva
-static void SpriteRowsShowBackground(void *ctx, int part, int y0, int y1) {
-  int w = *(const int *)ctx, ext = ((const int *)ctx)[1];
-  for (int y = y0; y < y1; y++)
-    for (int x = 0; x < w; x++) {
-      int i = y * w + x;
-      uint32 l = g_pre[i] >> 24;
-      // the place names of the ending too: the shore goes on under the letters
-      // as it is (filled from the nearest pixel, the letters made a shore of
-      // their own shape when an island passed under them, with its foam)
-      if (l != 4 && l != 6 && !(l == kLayerHud && HdFx_EndingScene()))
-        continue;
-      int c15 = BgUnderSprite(x, y, ext, NULL, NULL, NULL);
-      if (c15 >= 0)
-        g_pre[i] = (g_pre[i] & 0xff000000) | SnesColor((uint16)c15);
-    }
-}
-
 static void SpritesShowBackground(int w, int h, int ext) {
-  int ctx[2] = { w, ext };
-  HdPar_For(SpriteRowsShowBackground, ctx, h);
+  // the place names of the ending too: the shore goes on under the letters
+  // as it is (filled from the nearest pixel, the letters made a shore of
+  // their own shape when an island passed under them, with its foam)
+  bool letters = HdFx_EndingScene() != 0;
+  for (int y = 0; y < h; y++) {
+    uint32 *pre = g_pre + y * g_stride;
+    for (int x = 0; x < w; x += kGroup) {
+      if (!letters && !GroupBits(GroupSpriteLayer(pre + x)))
+        continue;
+      for (int xx = x; xx < IntMin(x + kGroup, w); xx++) {
+        uint32 l = pre[xx] >> 24;
+        if (l != 4 && l != 6 && !(l == kLayerHud && letters))
+          continue;
+        int c15 = BgUnderSprite(xx, y, ext, NULL, NULL, NULL);
+        if (c15 >= 0)
+          pre[xx] = (pre[xx] & 0xff000000) | SnesColor((uint16)c15);
+      }
+    }
+  }
 }
 
 // Regola per tutti gli sprite: per l'acqua sono buchi. Il colore dello sfondo
@@ -2029,57 +2410,61 @@ static void SpritesShowBackground(int w, int h, int ext) {
 // sprite com'e' attorno, e lo sprite non fa mai da riva ne' da acqua. Si rifa'
 // dopo ogni passo che cambia la riva, prima delle distanze
 // The nearest real pixel of each sprite pixel depends only on g_spr, which is
-// fixed after ClassifyRows: the first fill of the frame looks for it and keeps
-// it in g_spr_src (-1 = none), the later fills reuse it
-typedef struct FillJob {
-  int w, h;
-  bool ready;  // g_spr_src already filled in this frame
-} FillJob;
+// fixed after ClassifyRows: it is looked for once per frame, for the pixels of
+// the sprites alone (from -1 = none)
+typedef struct Hole {
+  int32 at, from;
+} Hole;
+static Hole *g_holes;
+static int g_num_holes, g_holes_cap;
 
-static bool g_spr_src_ready;
-
-static void FillSpriteRows(void *ctx, int part, int y0, int y1) {
-  const FillJob *j = (const FillJob *)ctx;
-  int w = j->w, h = j->h;
+static int NearestReal(int x, int y, int w, int h) {
   static const int kDx[4] = { -1, 1, 0, 0 }, kDy[4] = { 0, 0, -1, 1 };
-  for (int y = y0; y < y1; y++)
-    for (int x = 0; x < w; x++) {
-      int i = y * w + x;
-      if (g_spr[i] != 1)
-        continue;
-      int best = -1;
-      if (j->ready) {
-        best = g_spr_src[i];
-      } else {
-        int best_d = 65;
-        for (int d = 0; d < 4; d++) {
-          int xx = x, yy = y;
-          for (int s = 1; s < best_d; s++) {
-            xx += kDx[d], yy += kDy[d];
-            if (xx < 0 || xx >= w || yy < 0 || yy >= h)
-              break;
-            int r = yy * w + xx;
-            if (g_spr[r] != 1) {
-              best = r, best_d = s;
-              break;
-            }
-          }
-        }
-        g_spr_src[i] = best;
+  int best = -1, best_d = 65;
+  for (int d = 0; d < 4; d++) {
+    int xx = x, yy = y;
+    for (int s = 1; s < best_d; s++) {
+      xx += kDx[d], yy += kDy[d];
+      if (xx < 0 || xx >= w || yy < 0 || yy >= h)
+        break;
+      int r = yy * g_stride + xx;
+      if (g_spr[r] != 1) {
+        best = r, best_d = s;
+        break;
       }
-      if (g_kind[i] == 2 || g_kind[i] == 6)
-        continue;  // sopra cascate e getti restano 6 (non le interrompono)
-      if (best < 0)
-        continue;
-      g_kind[i] = g_kind[best] == 2 ? 6 : g_kind[best], g_depth[i] = g_depth[best], g_fixed[i] = g_fixed[best];
-      g_pre[i] = (g_pre[i] & 0xff000000) | (g_pre[best] & 0xffffff);
+    }
+  }
+  return best;
+}
+
+static void FindHoles(int w, int h) {
+  g_num_holes = 0;
+  for (int y = 0; y < h; y++)
+    for (int x = 0; x < w; x += kGroup) {
+      int i = y * g_stride + x;
+      for (unsigned m = GroupBits(GroupIs(g_spr + i, 1)); m; m &= m - 1) {
+        if (g_num_holes == g_holes_cap) {
+          int cap = g_holes_cap ? g_holes_cap * 2 : 4096;
+          Hole *p = realloc(g_holes, cap * sizeof(Hole));
+          if (!p)
+            return;
+          g_holes = p, g_holes_cap = cap;
+        }
+        int b = LowestBit(m), from = NearestReal(x + b, y, w, h);
+        if (from >= 0)
+          g_holes[g_num_holes++] = (Hole) { i + b, from };
+      }
     }
 }
 
-static void FillSpriteHoles(int w, int h) {
-  FillJob j = { w, h, g_spr_src_ready };
-  HdPar_For(FillSpriteRows, &j, h);
-  g_spr_src_ready = true;
+static void FillSpriteHoles(void) {
+  for (int k = 0; k < g_num_holes; k++) {
+    int i = g_holes[k].at, r = g_holes[k].from;
+    if (g_kind[i] == 2 || g_kind[i] == 6)
+      continue;  // sopra cascate e getti restano 6 (non le interrompono)
+    g_kind[i] = g_kind[r] == 2 ? 6 : g_kind[r], g_depth[i] = g_depth[r], g_fixed[i] = g_fixed[r];
+    g_pre[i] = (g_pre[i] & 0xff000000) | (g_pre[r] & 0xffffff);
+  }
 }
 
 // Alla fine: l'acqua sotto gli sprite resta acqua per le distanze dalla riva,
@@ -2087,29 +2472,30 @@ static void FillSpriteHoles(int w, int h) {
 // (g_obj_math) restano acqua da dipingere: si sommano dopo. Solo se lo strato
 // sommato e' quello sotto lo sprite: con la pioggia e le nebbie il gioco
 // somma lo strato della pioggia, e lo sprite deve restare com'e'
-static bool SeeThroughWater(int i, int w, int ext) {
+static bool SeeThroughWater(uint32 math, int x, int y, int ext) {
   int n, wx, wy;
-  return BgUnderSprite(i % w, i / w, ext, &n, &wx, &wy) >= 0 && n == (int)(g_obj_math[i] >> 24 & 7);
+  return BgUnderSprite(x, y, ext, &n, &wx, &wy) >= 0 && n == (int)(math >> 24 & 7);
 }
 
 static void KeepSpritesOverWater(int w, int h, int ext) {
   g_num_see_through = 0;
-  for (int i = 0; i < w * h; i++) {
-    uint32 l = g_pre[i] >> 24;
-    if (g_kind[i] != 1 || (l != 4 && l != 6 && !g_spr[i]))
-      continue;
-    if (g_obj_math_valid && (g_obj_math[i] >> 31) && SeeThroughWater(i, w, ext)) {
-      g_num_see_through++;
-      continue;
+  int n = CollectSpots(kSpot_Sprite, w, h, g_queue);
+  for (int k = 0; k < n; k++) {
+    int i = g_queue[k], x = i % g_stride, y = i / g_stride;
+    if (g_obj_math_valid) {
+      uint32 *math = &g_obj_math[y * w + x];
+      if ((*math >> 31) && SeeThroughWater(*math, x, y, ext)) {
+        g_num_see_through++;
+        continue;
+      }
+      *math = 0;
     }
-    if (g_obj_math_valid)
-      g_obj_math[i] = 0;
     g_kind[i] = 7;
   }
 }
 
-static inline bool SeeThrough(int i) {
-  return g_obj_math_valid && (g_obj_math[i] >> 31) && g_kind[i] == 1;
+static inline bool SeeThrough(int x, int y, int w) {
+  return g_obj_math_valid && (g_obj_math[y * w + x] >> 31) && g_kind[y * g_stride + x] == 1;
 }
 
 // Prima di dipingere gli sprite trasparenti: il pixel illuminato era sprite
@@ -2118,20 +2504,20 @@ static inline bool SeeThrough(int i) {
 static void SeeThroughLight(uint8 *pixels, int pitch, int w, int h) {
   for (int y = 0; y < h; y++) {
     uint32 *row = (uint32 *)(pixels + y * pitch);
-    const uint32 *pre = g_pre + y * w;
+    const uint32 *pre = g_pre + y * g_stride;
+    const uint8 *kind = g_kind + y * g_stride;
     int ref = -1;
     for (int x = 0; x < w; x++) {
-      int i = y * w + x;
       uint32 l = pre[x] >> 24;
-      if (!SeeThrough(i)) {
-        if (g_kind[i] == 1 && l != 4 && l != 6)
+      if (!SeeThrough(x, y, w)) {
+        if (kind[x] == 1 && l != 4 && l != 6)
           ref = x;
         continue;
       }
       int r = ref;
       for (int xx = x + 1; r < 0 && xx < w; xx++) {
         uint32 ll = pre[xx] >> 24;
-        if (g_kind[i - x + xx] == 1 && ll != 4 && ll != 6)
+        if (kind[xx] == 1 && ll != 4 && ll != 6)
           r = xx;
       }
       uint32 out = pre[x] & 0xff000000;
@@ -2153,10 +2539,9 @@ static void AddSeeThroughSprites(uint8 *pixels, int pitch, int w, int h) {
   for (int y = 0; y < h; y++) {
     uint32 *row = (uint32 *)(pixels + y * pitch);
     for (int x = 0; x < w; x++) {
-      int i = y * w + x;
-      if (!SeeThrough(i))
+      if (!SeeThrough(x, y, w))
         continue;
-      uint32 o = g_obj_math[i], out = 4u << 24;
+      uint32 o = g_obj_math[y * w + x], out = 4u << 24;
       for (int sh = 0; sh <= 16; sh += 8) {
         int a = row[x] >> sh & 0xff, s = o >> sh & 0xff;
         int v = (o & 0x40000000) ? (a + s) >> 1 : a + s;
@@ -2175,60 +2560,57 @@ static void AddSeeThroughSprites(uint8 *pixels, int pitch, int w, int h) {
 static bool g_see_mixed, g_see_new;
 static int g_see_cam_x, g_see_cam_y, g_see_w;
 
-// Pixel i of a mixed frame is in the room whose floor shows through
-static bool SeeFloorAt(int i) {
-  int wx = i % g_see_w + g_see_cam_x, wy = i / g_see_w + g_see_cam_y;
+// Pixel (x, y) of a mixed frame is in the room whose floor shows through
+static bool SeeFloorAt(int x, int y) {
+  int wx = x + g_see_cam_x, wy = y + g_see_cam_y;
   int room = (wy >> 9 & 15) << 4 | (wx >> 9 & 15);
   return (room == (dungeon_room_index & 0xff)) == g_see_new;
 }
 
 // La riva vera, pixel per pixel (i due passi di HdWater_Apply)
 typedef struct ShoreJob {
-  int pass, reach, tol;
+  int reach, tol;
   bool outdoors;
-  int w, cam_x, cam_y, ext;
+  int cam_x, cam_y, ext;
 } ShoreJob;
 
-// Nei labirinti: il pixel e' in una casella di pavimento normale (attributo
-// 0x00 sul pavimento). Li' la riva si cerca solo vicino e con i colori
-// dell'acqua: nel Palazzo del Ghiaccio (stanza 0x120) i puntini azzurri del
-// corridoio largo 32 pixel fra due vasche diventavano acqua con i bagliori
-static bool IsPlainFloorPixel(const ShoreJob *j, int i) {
-  int wx = i % j->w - j->ext + j->cam_x, wy = i / j->w + j->cam_y;
-  int pos = HdWater_DungPos(wx, wy);
-  return HdWater_DungAttr(pos, wx, wy) == 0x00;
+// First: water marked by the game with the colour of something else is shore
+static void ShoreLinePixels(const ShoreJob *j, int w, int h) {
+  SpotJob s = { kSpot_ShoreLine, g_near_cap - 4 * kDistUnit,
+                kLook_Water | kLook_Ring | (j->outdoors ? kLook_Bluish : 0) };
+  int n = CollectSpotsOf(&s, w, h, g_queue);
+  for (int k = 0; k < n; k++) {
+    int i = g_queue[k];
+    if (!(g_see_mixed && SeeFloorAt(i % g_stride, i / g_stride)))
+      g_kind[i] = 3;
+  }
 }
 
-// In dungeons: the pixel is in a chest cell (closed 0x58-0x5d, minigame 0x63,
-// opened 0x27). The inside of an opened chest standing in the water (Swamp
-// Palace, room 0x28) has a blue close to the water's and became water
-static bool IsChestPixel(const ShoreJob *j, int i) {
-  int wx = i % j->w - j->ext + j->cam_x, wy = i / j->w + j->cam_y;
-  uint8 attr = HdWater_DungAttr(HdWater_DungPos(wx, wy), wx, wy);
-  return attr == 0x27 || (attr >= 0x58 && attr <= 0x5d) || attr == 0x63;
-}
-
-static void ShorePixels(void *ctx, int part, int i0, int i1) {
-  const ShoreJob *j = (const ShoreJob *)ctx;
-  bool outdoors = j->outdoors;
-  if (j->pass == 0) {
-    for (int i = i0; i < i1; i++)
-      if (g_kind[i] == 1 && !g_fixed[i] && g_dist[i] <= 4 * kDistUnit && !IsNearWaterColor(g_pre[i], 24) &&
-          !(outdoors && IsBluish(g_pre[i])) && !(g_see_mixed && SeeFloorAt(i)) && !InIslandRing(i))
-        g_kind[i] = 3;
-  } else {
-    for (int i = i0; i < i1; i++)
-      if (g_kind[i] == 3 && g_dist[i] <= j->reach &&
-          (IsNearWaterColor(g_pre[i], j->tol) || outdoors && IsBluish(g_pre[i]))) {
-        // nei labirinti l'acqua e' azzurra o verde (IsWaterTint): i muri grigio
-        // azzurri accanto alla vasca della stanza 0x28 diventavano acqua
-        if (!outdoors && (!IsWaterTint(g_pre[i]) || IsChestPixel(j, i) || (g_see_mixed && SeeFloorAt(i))))
-          continue;
-        if (!outdoors && j->tol && IsPlainFloorPixel(j, i) &&
-            (g_dist[i] > 12 * kDistUnit || !IsNearWaterColor(g_pre[i], 0)))
-          continue;
-        g_kind[i] = 1, g_depth[i] = 0;
-      }
+// Then: near the water, shore with the colour of the water is water
+static void ShorePixels(const ShoreJob *j, int w, int h) {
+  SpotJob s = { kSpot_NearWater, g_near_cap - j->reach, kLook_WaterTol | (j->outdoors ? kLook_Bluish : 0) };
+  int n = CollectSpotsOf(&s, w, h, g_queue);
+  for (int k = 0; k < n; k++) {
+    int i = g_queue[k];
+    if (!j->outdoors) {
+      int x = i % g_stride, y = i / g_stride, wx = x - j->ext + j->cam_x, wy = y + j->cam_y;
+      uint8 attr = HdWater_DungAttr(HdWater_DungPos(wx, wy), wx, wy);
+      // nei labirinti l'acqua e' azzurra o verde (IsWaterTint): i muri grigio
+      // azzurri accanto alla vasca della stanza 0x28 diventavano acqua.
+      // Chests (closed 0x58-0x5d, minigame 0x63, opened 0x27): the inside of
+      // an opened one standing in the water (Swamp Palace, room 0x28) has a
+      // blue close to the water's and became water
+      bool chest = attr == 0x27 || (attr >= 0x58 && attr <= 0x5d) || attr == 0x63;
+      if (!IsWaterTint(g_pre[i]) || chest || (g_see_mixed && SeeFloorAt(x, y)))
+        continue;
+      // pavimento normale (attributo 0x00): li' la riva si cerca solo vicino e
+      // con i colori dell'acqua: nel Palazzo del Ghiaccio (stanza 0x120) i
+      // puntini azzurri del corridoio largo 32 pixel fra due vasche
+      // diventavano acqua con i bagliori
+      if (j->tol && attr == 0x00 && (DistAt(i) > 12 * kDistUnit || !IsNearWaterColor(g_pre[i], 0)))
+        continue;
+    }
+    MakeWater(i);
   }
 }
 
@@ -2237,42 +2619,57 @@ static void ShorePixels(void *ctx, int part, int i0, int i1) {
 // prendeva solo i primi 4 e il resto diventava acqua, fino ai sassi, o restava
 // a pezzetti. Dalla riva gia' trovata si va avanti nei pixel d'acqua con un
 // colore ben diverso da quelli dell'acqua (e non azzurri, come la fascia scura
-// lungo la riva del Mondo Chiaro). g_sum2 fa da coda e g_dist dal passo
-// fatto: si riempiono di nuovo dopo
-// Water pixel r (>= 0) that GrowShore turns into shore: color far from the water
+// lungo la riva del Mondo Chiaro). g_near dal passo fatto: si riempie di
+// nuovo dopo
+// Water pixel r that GrowShore turns into shore: color far from the water
 static inline bool ShoreGrowsInto(int r) {
-  return r >= 0 && g_kind[r] == 1 && !g_fixed[r] && !IsNearWaterColor(g_pre[r], 48) && !IsBluish(g_pre[r]) &&
-         !InIslandRing(r);
+  return g_kind[r] == 1 && !g_fixed[r] && !(g_look[r] & (kLook_WaterFar | kLook_Bluish | kLook_Ring));
 }
 
 static void GrowShore(int w, int h) {
   enum { kMaxSteps = 16 };
-  uint32 *q = g_sum2;
-  int top = 0, n = w * h;
-  for (int i = 0; i < n; i++) {
-    if (g_kind[i] != 3)
-      continue;
-    int nb[4];
-    Neighbors4(i, w, n, nb);
+  const uint32 kBelow = 1u << 31;
+  int n = CollectSpots(kSpot_ByFarColor, w, h, g_queue);
+  uint32 *q = g_queue + n;
+  int top = 0, s = 0, below = 0, right = -1;
+  // the first step goes over the picture in order, and takes in what it has
+  // just turned into shore on the right or below: those pixels come in
+  // order too, so it goes on with the first among them and the list
+  for (;;) {
+    int i;
+    while (below < top && !(q[below] & kBelow))
+      below++;
+    if (right >= 0) {
+      i = right;
+    } else if (s < n && !(below < top && (q[below] & ~kBelow) < g_queue[s])) {
+      i = g_queue[s++];
+    } else if (below < top) {
+      i = q[below++] & ~kBelow;
+    } else {
+      break;
+    }
+    right = -1;
+    int nb[4] = { i - 1, i + 1, i - g_stride, i + g_stride };
     for (int k = 0; k < 4; k++) {
       int r = nb[k];
       if (!ShoreGrowsInto(r))
         continue;
-      g_kind[r] = 3, g_dist[r] = 1;
-      q[top++] = r;
+      g_kind[r] = 3, g_near[r] = 1;
+      q[top++] = k == 3 ? r | kBelow : r;
+      if (k == 1)
+        right = r;
     }
   }
   for (int head = 0; head < top; head++) {
-    int p = q[head];
-    if (g_dist[p] >= kMaxSteps)
+    int p = q[head] & ~kBelow;
+    if (g_near[p] >= kMaxSteps)
       continue;
-    int nb[4];
-    Neighbors4(p, w, n, nb);
+    int nb[4] = { p - 1, p + 1, p - g_stride, p + g_stride };
     for (int k = 0; k < 4; k++) {
       int r = nb[k];
       if (!ShoreGrowsInto(r))
         continue;
-      g_kind[r] = 3, g_dist[r] = g_dist[p] + 1;
+      g_kind[r] = 3, g_near[r] = g_near[p] + 1;
       q[top++] = r;
     }
   }
@@ -2282,71 +2679,46 @@ static void GrowShore(int w, int h) {
 // puntini, piu' lunga di un'isoletta: restava riva e faceva dei buchi nella
 // schiuma bianca alla base. Un pixel di riva con la cascata subito sopra
 // (fino a 3 pixel) e l'acqua subito sotto (fino a 3 pixel) e' acqua
-// in parallelo per righe: prima si segna (9) e poi si fa acqua, cosi' ogni
-// pixel guarda i tipi di prima come quando si andava in ordine
-typedef struct FallBaseJob {
-  int w, h, mode;
-} FallBaseJob;
-
-static void FallBaseRows(void *ctx, int part, int y0, int y1) {
-  const FallBaseJob *j = (const FallBaseJob *)ctx;
-  int w = j->w, h = j->h;
-  for (int y = y0 < 1 ? 1 : y0; y < y1 && y < h - 1; y++)
-    for (int x = 0; x < w; x++) {
-      int i = y * w + x;
-      if (j->mode == 1) {
-        if (g_kind[i] == 9)
-          g_kind[i] = 1, g_depth[i] = 0;
-        continue;
-      }
-      if (g_kind[i] != 3)
-        continue;
-      bool up = false, down = false;
-      for (int d = 1; d <= 3; d++) {
-        if (y - d >= 0 && g_kind[i - d * w] == 2) up = true;
-        if (y + d < h && g_kind[i + d * w] == 1) down = true;
-      }
-      if (up && down)
-        g_kind[i] = 9;
-    }
-}
-
 static void FillFallBase(int w, int h) {
-  FallBaseJob j = { w, h, 0 };
-  HdPar_For(FallBaseRows, &j, h);
-  j.mode = 1;
-  HdPar_For(FallBaseRows, &j, h);
+  int top = 0;
+  for (int y = 1; y < h - 1; y++)
+    for (int x = 0; x < w; x += kGroup) {
+      int i = y * g_stride + x;
+      for (unsigned m = GroupBits(GroupIs(g_kind + i, 3)); m; m &= m - 1) {
+        int p = i + LowestBit(m);
+        bool up = false, down = false;
+        for (int d = 1; d <= 3; d++) {
+          if (y - d >= 0 && g_kind[p - d * g_stride] == 2) up = true;
+          if (y + d < h && g_kind[p + d * g_stride] == 1) down = true;
+        }
+        if (up && down)
+          g_queue[top++] = p;
+      }
+    }
+  for (int k = 0; k < top; k++)
+    MakeWater(g_queue[k]);
 }
 
 // L'acqua azzurra attaccata all'acqua (fino a 40 pixel di cammino) e' acqua:
 // in mezzo ai gruppi di sassi (fiume a est del castello) ci sono pezzi d'acqua
 // dentro caselle di sasso a piu' di 12 pixel dalle caselle d'acqua.
-// g_sum2 fa da coda e g_dist dal passo fatto: si riempiono di nuovo dopo
+// g_near dal passo fatto: si riempie di nuovo dopo
 static void GrowBluishWater(int w, int h) {
   enum { kMaxSteps = 40 };
-  uint32 *q = g_sum2;
-  int top = 0, n = w * h;
-  for (int i = 0; i < n; i++) {
-    if (g_kind[i] != 3 || !IsBluish(g_pre[i]))
-      continue;
-    int x = i % w;
-    if ((x > 0 && g_kind[i - 1] == 1) || (x < w - 1 && g_kind[i + 1] == 1) ||
-        (i >= w && g_kind[i - w] == 1) || (i + w < n && g_kind[i + w] == 1))
-      q[top++] = i, g_dist[i] = 1;
-  }
-  for (int j = 0; j < top; j++)
-    g_kind[q[j]] = 1, g_depth[q[j]] = 0;
+  uint32 *q = g_queue;
+  int top = CollectSpots(kSpot_Bluish, w, h, q);
+  for (int k = 0; k < top; k++)
+    MakeWater(q[k]), g_near[q[k]] = 1;
   for (int head = 0; head < top; head++) {
     int p = q[head];
-    if (g_dist[p] >= kMaxSteps)
+    if (g_near[p] >= kMaxSteps)
       continue;
-    int nb[4];
-    Neighbors4(p, w, n, nb);
+    int nb[4] = { p - 1, p + 1, p - g_stride, p + g_stride };
     for (int k = 0; k < 4; k++) {
       int r = nb[k];
-      if (r < 0 || g_kind[r] != 3 || !IsBluish(g_pre[r]))
+      if (g_kind[r] != 3 || !IsBluish(g_pre[r]))
         continue;
-      g_kind[r] = 1, g_depth[r] = 0, g_dist[r] = g_dist[p] + 1;
+      MakeWater(r), g_near[r] = g_near[p] + 1;
       q[top++] = r;
     }
   }
@@ -2369,6 +2741,72 @@ static int FlowAt(int wx, int wy) {
   return e & 0x4000 ? 1 : -1;
 }
 
+// The picture is painted in pieces: the threads take one each, and those
+// without water are skipped
+enum { kPieceW = 128, kPieceH = 64 };
+
+// Media dei colori dell'acqua (prima delle luci) in un quadrato di lato
+// 2r+1: toglie le righe dell'acqua dello SNES ma tiene le zone chiare
+// dell'acqua bassa e quelle scure dell'acqua profonda.
+// Per pixel due numeri che si sommano come numeri interi perche' ogni campo
+// resta nel suo spazio (il quadrato ha 225 pixel, 225 * 255 = 57375):
+//  colour: blu | verde << 16 | rosso << 32 | quanti << 48
+//  depth:  quanti bassi | quanti con profondita' nota << 16
+enum { kBlurCols = (kPieceW + 2 * kBlurRadius + 15) & ~15 };
+typedef struct BlurRow {
+  uint64 colour[kBlurCols];
+  uint32 depth[kBlurCols];
+} BlurRow;
+
+// n pixels from i on: only water counts (also under the sprites, 7). Le onde
+// animate contano col colore dell'acqua, non con quello della fase (gli archi
+// scuri facevano una macchia che cambiava ogni 9 fotogrammi)
+static void ReadBlurRow(BlurRow *b, int i, int n, uint32 wave_colour) {
+#if WATER_SSE2
+  const Group zero = _mm_setzero_si128(), one = _mm_set1_epi8(1), wave = _mm_set1_epi32((int)(wave_colour & 0xffffff));
+  const Group rgb = _mm_set1_epi32(0xffffff), counted = _mm_set1_epi32(1 << 24);
+  for (int k = 0; k < n; k += 16) {
+    Group water = GroupOr(GroupIs(g_kind + i + k, 1), GroupIs(g_kind + i + k, 7));
+    if (!GroupBits(water)) {
+      memset(b->colour + k, 0, 16 * sizeof(uint64)), memset(b->depth + k, 0, 16 * sizeof(uint32));
+      continue;
+    }
+    Group waves = wave_colour ? GroupHas(g_fixed + i + k, 0xff) : zero;
+    // each byte of a mask four times: a pixel
+    Group water2[2] = { _mm_unpacklo_epi8(water, water), _mm_unpackhi_epi8(water, water) };
+    Group waves2[2] = { _mm_unpacklo_epi8(waves, waves), _mm_unpackhi_epi8(waves, waves) };
+    for (int q = 0; q < 4; q++) {
+      Group w2 = water2[q >> 1], v2 = waves2[q >> 1];
+      Group is = q & 1 ? _mm_unpackhi_epi16(w2, w2) : _mm_unpacklo_epi16(w2, w2);
+      Group wv = q & 1 ? _mm_unpackhi_epi16(v2, v2) : _mm_unpacklo_epi16(v2, v2);
+      Group c = _mm_and_si128(_mm_loadu_si128((const __m128i *)(g_pre + i + k + q * 4)), rgb);
+      c = _mm_or_si128(_mm_andnot_si128(wv, c), _mm_and_si128(wv, wave));
+      c = _mm_and_si128(_mm_or_si128(c, counted), is);
+      _mm_storeu_si128((__m128i *)(b->colour + k + q * 4), _mm_unpacklo_epi8(c, zero));
+      _mm_storeu_si128((__m128i *)(b->colour + k + q * 4 + 2), _mm_unpackhi_epi8(c, zero));
+    }
+    Group low = _mm_and_si128(_mm_and_si128(GroupIs(g_depth + i + k, 2), water), one);
+    Group known = _mm_and_si128(_mm_and_si128(GroupHas(g_depth + i + k, 0xff), water), one);
+    Group low0 = _mm_unpacklo_epi8(low, zero), low1 = _mm_unpackhi_epi8(low, zero);
+    Group known0 = _mm_unpacklo_epi8(known, zero), known1 = _mm_unpackhi_epi8(known, zero);
+    _mm_storeu_si128((__m128i *)(b->depth + k), _mm_unpacklo_epi16(low0, known0));
+    _mm_storeu_si128((__m128i *)(b->depth + k + 4), _mm_unpackhi_epi16(low0, known0));
+    _mm_storeu_si128((__m128i *)(b->depth + k + 8), _mm_unpacklo_epi16(low1, known1));
+    _mm_storeu_si128((__m128i *)(b->depth + k + 12), _mm_unpackhi_epi16(low1, known1));
+  }
+#else
+  for (int k = 0; k < n; k++) {
+    int p = i + k;
+    b->colour[k] = 0, b->depth[k] = 0;
+    if (g_kind[p] != 1 && g_kind[p] != 7)
+      continue;
+    uint32 c = g_fixed[p] && wave_colour ? wave_colour : g_pre[p];
+    b->colour[k] = (c & 0xff) | (c & 0xff00) << 8 | (uint64)(c & 0xff0000) << 16 | 1ull << 48;
+    b->depth[k] = (g_depth[p] == 2) | (uint32)(g_depth[p] != 0) << 16;
+  }
+#endif
+}
+
 typedef struct PaintJob {
   uint8 *pixels;
   int pitch, w, h, cam_x, cam_y, ext;
@@ -2376,6 +2814,7 @@ typedef struct PaintJob {
   bool outdoors, see_floor, dark_shore;
   float vflow_y;  // how far the water of effect 8 has run south (g_vflow_y)
   bool old_vflow;  // the room left in a scroll has that current (g_old_vspeed)
+  int pieces_x;
 } PaintJob;
 
 // Il pavimento (BG2) nel punto del mondo, come lo disegnerebbe la PPU senza
@@ -2398,164 +2837,374 @@ static uint32 FloorColor(int wx, int wy) {
   return SnesColor(HdFx_RealBg(ppu->cgram, v ? (e >> 10 & 7) * 16 + v : 0));
 }
 
-// I pixel d'acqua di una striscia di righe
-static void PaintWaterRows(void *ctx, int part, int y0, int y1) {
-  const PaintJob *j = (const PaintJob *)ctx;
-  uint8 *pixels = j->pixels;
-  int pitch = j->pitch, w = j->w, h = j->h, cam_x = j->cam_x, cam_y = j->cam_y, ext = j->ext;
-  float t = j->t;
-  bool see_floor = j->see_floor, dark_shore = j->dark_shore;
-  for (int y = y0; y < y1; y++) {
-    uint32 *row = (uint32 *)(pixels + y * pitch);
-    const uint32 *pre = g_pre + y * w;
-    float wy0 = (float)(y + cam_y);
-    for (int x = 0; x < w; x++) {
-      int i = y * w + x;
-      if (g_kind[i] != 1)
-        continue;
-      const uint32 *ps = &g_sum2[i * kSumCh];
-      // r, g, b, quanti, quanti bassi, quanti con profondita' nota
-      int s[6] = { ps[0] & 0xffff, ps[0] >> 16, ps[1] & 0xffff, ps[1] >> 16 & 0xff, ps[1] >> 24, ps[2] };
-      float inv = 1.0f / (s[3] ? s[3] : 1);
-      float br = s[0] * inv, bg = s[1] * inv, bb = s[2] * inv;
-      float wx = (float)(x - ext + cam_x), wy = wy0;
-      // nella corrente il disegno della superficie scorre (0.5 pixel per frame)
-      int flow = j->outdoors ? 0 : FlowAt((int)wx, (int)wy);
-      float px = wx;
-      if (flow)
-        wx -= flow * t * 0.5f;
-      // Water flowing south (room effect 8, Palace of the Four Swords): the
-      // surface runs down with the current (FsPalace_CurrentSpeed)
-      // (in a scroll the room left keeps its own current: its streaks went)
-      bool here = !HdFx_DungeonPassing() || InLoadedRoom((int)wx, (int)wy);
-      bool vflow = !j->outdoors && !flow && (here ? dung_hdr_collision_2 == 8 : j->old_vflow);
-      if (vflow)
-        wy -= j->vflow_y;
-      float d = (float)g_dist[i] / kDistUnit;
-      // quanta acqua c'e' nel quadrato della media (225 pixel), contando come
-      // acqua la parte fuori dallo schermo: ai bordi dell'immagine il quadrato
-      // e' tagliato e l'acqua sembrava poca (righe delle fontane sui bordi)
-      int qx = (x + kBlurRadius < w ? x + kBlurRadius : w - 1) - (x - kBlurRadius > 0 ? x - kBlurRadius : 0) + 1;
-      int qy = (y + kBlurRadius < h ? y + kBlurRadius : h - 1) - (y - kBlurRadius > 0 ? y - kBlurRadius : 0) + 1;
-      float amount = (float)s[3] + (float)((2 * kBlurRadius + 1) * (2 * kBlurRadius + 1) - qx * qy);
-      float deep = HdFx_Smooth(0, 26, d);
-      // Acqua bassa (0x09) e alta (0x08) ben distinguibili, con un passaggio
-      // morbido (media sul quadrato di 15 pixel). I colori restano quelli
-      // dell'acqua originale (azzurro e blu in Hyrule, verde chiaro e scuro
-      // nel Mondo Oscuro): l'alta un po' piu' scura al largo, la bassa quasi
-      // uguale, e riflessi, macchie e schiuma prendono la tinta dell'acqua
-      // invece di un azzurro fisso (prima l'acqua era piu' chiara e la palude
-      // del Mondo Oscuro diventava verde menta).
-      // Dove non si sa (acqua delle caselle di riva) vale la media dei vicini
-      float sf = s[5] ? (float)s[4] / s[5] : 0;
-      float shallow = HdFx_Smooth(0.2f, 0.8f, sf);
-      float dk = 1.02f - 0.14f * deep;
-      float r = br * (dk + (1.04f - dk) * shallow), g = bg * (dk + (1.04f - dk) * shallow), b = bb * (dk + (1.04f - dk) * shallow);
+// ---------------------------------------------------------------------------
+// The water pixels of a row of a piece, a list for each quantity: the loops
+// over them are plain, so that the compiler does 4 pixels at a time
+
+// Smoothstep as HdFx_Smooth, for those loops (no calls in it: TCC makes them all)
+static inline float Smooth(float a, float b, float v) {
+  float s = (v - a) / (b - a);
+  s = s < 0 ? 0 : s;
+  s = s > 1 ? 1 : s;
+  return s * s * (3 - 2 * s);
+}
+
+// out = Noise(x * scale + move + shift, y), x never going back. The noise is
+// linear between two corners of its cells once y is given: the corners of the
+// row are worked out once, the pixels only go from one to the next
+static void NoiseRow(float *__restrict out, const float *__restrict x, int n, float scale, float move, float shift, float y) {
+  enum { kMaxCorners = kPieceW };
+  float corner[kMaxCorners + 1], step[kMaxCorners], tx[kPieceW];
+  int cell[kPieceW];
+  int first = (int)floorf(x[0] * scale + move + shift);
+  for (int k = 0; k < n; k++) {
+    float v = x[k] * scale + move + shift - (float)first, f = (float)(int)v;
+    float s = v - f;
+    cell[k] = (int)v, tx[k] = s * s * (3 - 2 * s);
+  }
+  float fy = floorf(y), ty = y - fy;
+  int iy = (int)fy, corners = IntMin(cell[n - 1] + 1, kMaxCorners);
+  ty = ty * ty * (3 - 2 * ty);
+  for (int k = 0; k <= corners; k++) {
+    float up = Rnd(first + k, iy);
+    corner[k] = up + (Rnd(first + k, iy + 1) - up) * ty;
+  }
+  for (int k = 0; k < corners; k++)
+    step[k] = corner[k + 1] - corner[k];
+  for (int k = 0; k < n; k++)
+    out[k] = corner[cell[k]] + step[cell[k]] * tx[k];
+}
+
+// sinf of the n values
+static void SinRow(float *__restrict v, int n) {
+  for (int k = 0; k < n; k++) {
+    // half turns taken away (pi in three parts, the first ones exact), then the series
+    int q = (int)(v[k] * 0.318309886f + (v[k] < 0 ? -0.5f : 0.5f));
+    float f = (float)q, a = v[k] - f * 3.140625f - f * 9.67502593994140625e-4f - f * 1.509957990978376432e-7f, b = a * a;
+    float s = a + a * b * (-1.0f / 6 + b * (1.0f / 120 + b * (-1.0f / 5040 + b * (1.0f / 362880 - b * (1.0f / 39916800)))));
+    v[k] = s * (float)(1 - 2 * (q & 1));
+  }
+}
+
+// Colour part to 0-255
+static inline int ToByte(float v) {
+  v = v < 0 ? 0 : v;
+  v = v > 255 ? 255 : v;
+  return (int)(v + 0.5f);
+}
+
+typedef struct WaterRow {
+  int n;  // pixels, and up to a multiple of 4 the last one repeated
+  int x[kPieceW], dist[kPieceW];
+  uint64 colour[kPieceW];  // sums of the square of the mean (BlurRow)
+  uint32 depth[kPieceW];
+  int off[kPieceW];  // pixels of the square off the picture
+  int flow;    // current of the room of these pixels (FlowAt)
+  bool vflow;  // (room effect 8)
+} WaterRow;
+
+static float g_deep_at[27 * kDistUnit + 1];  // how deep by the distance from the shore
+
+static void PaintWaterRow(const PaintJob *j, WaterRow *s, int y) {
+  int n = s->n;
+  if (!n)
+    return;
+  for (; n & 3; n++) {
+    s->x[n] = s->x[n - 1], s->dist[n] = s->dist[n - 1], s->off[n] = s->off[n - 1];
+    s->colour[n] = s->colour[n - 1], s->depth[n] = s->depth[n - 1];
+  }
+  float t = j->t, wy = (float)(y + j->cam_y);
+  float wx[kPieceW], mean[3][kPieceW], col[3][kPieceW], light[3][kPieceW];
+  float deep[kPieceW], sf[kPieceW], shallow[kPieceW], a[kPieceW], b[kPieceW], c[kPieceW];
+  // nella corrente il disegno della superficie scorre (0.5 pixel per frame)
+  // Water flowing south (room effect 8, Palace of the Four Swords): the
+  // surface runs down with the current (FsPalace_CurrentSpeed)
+  float move = s->flow ? s->flow * t * 0.5f : 0;
+  if (s->vflow)
+    wy -= j->vflow_y;
+  // quanta acqua c'e' nel quadrato della media (225 pixel), contando come
+  // acqua la parte fuori dallo schermo: ai bordi dell'immagine il quadrato
+  // e' tagliato e l'acqua sembrava poca (righe delle fontane sui bordi)
+  float low[kPieceW], known[kPieceW], count[kPieceW], amount[kPieceW];
+  bool any_low = false, any_small = false;
+  for (int k = 0; k < n; k++) {
+    uint64 c = s->colour[k];
+    uint32 d = s->depth[k], lo = (uint32)c;
+    int cnt = (int)(c >> 48);
+    wx[k] = (float)(s->x[k] - j->ext + j->cam_x) - move;
+    deep[k] = g_deep_at[s->dist[k]];
+    mean[0][k] = (float)((int)(c >> 32) & 0xffff), mean[1][k] = (float)(int)(lo >> 16), mean[2][k] = (float)(int)(lo & 0xffff);
+    count[k] = (float)cnt, low[k] = (float)(int)(d & 0xffff), known[k] = (float)(int)(d >> 16);
+    amount[k] = (float)(cnt + s->off[k]);
+    any_low |= (d & 0xffff) != 0, any_small |= cnt + s->off[k] < 60;
+  }
+  // Acqua bassa (0x09) e alta (0x08) ben distinguibili, con un passaggio
+  // morbido (media sul quadrato di 15 pixel). I colori restano quelli
+  // dell'acqua originale (azzurro e blu in Hyrule, verde chiaro e scuro
+  // nel Mondo Oscuro): l'alta un po' piu' scura al largo, la bassa quasi
+  // uguale, e riflessi, macchie e schiuma prendono la tinta dell'acqua
+  // invece di un azzurro fisso (prima l'acqua era piu' chiara e la palude
+  // del Mondo Oscuro diventava verde menta).
+  // Dove non si sa (acqua delle caselle di riva) vale la media dei vicini
+  for (int k = 0; k < n; k++) {
+    sf[k] = low[k] / FloatMax(known[k], 1);
+    shallow[k] = Smooth(0.2f, 0.8f, sf[k]);
+    float dk = 1.02f - 0.14f * deep[k];
+    a[k] = dk + (1.04f - dk) * shallow[k];
+    b[k] = 1.0f / count[k];
+  }
+  for (int ch = 0; ch < 3; ch++)
+    for (int k = 0; k < n; k++) {
+      mean[ch][k] = mean[ch][k] * b[k];
+      col[ch][k] = mean[ch][k] * a[k];
       // tinta chiara dell'acqua: verso il bianco ma con il suo colore
-      float lr = br + (255 - br) * 0.55f, lg = bg + (255 - bg) * 0.55f, lb = bb + (255 - bb) * 0.55f;
-      if (shallow > 0) {
-        float c1 = 1 - fabsf(Noise(wx * (1 / 7.0f) + t * 0.012f, wy * (1 / 7.0f) - t * 0.008f) * 2 - 1);
-        float c2 = 1 - fabsf(Noise(wx * (1 / 5.0f) - t * 0.010f + 31, wy * (1 / 5.0f) + t * 0.009f) * 2 - 1);
-        float caust = (HdFx_Smooth(0.80f, 0.97f, c1) * 0.6f + HdFx_Smooth(0.82f, 0.98f, c2) * 0.4f) * shallow * 0.22f;
-        r += (lr - r) * caust, g += (lg - g) * caust, b += (lb - b) * caust;
-      }
+      light[ch][k] = mean[ch][k] + (255 - mean[ch][k]) * 0.55f;
+    }
+  if (any_low) {
+    NoiseRow(a, wx, n, 1 / 7.0f, t * 0.012f, 0, wy * (1 / 7.0f) - t * 0.008f);
+    NoiseRow(b, wx, n, 1 / 5.0f, -(t * 0.010f), 31, wy * (1 / 5.0f) + t * 0.009f);
+    for (int k = 0; k < n; k++) {
+      float c1 = 1 - fabsf(a[k] * 2 - 1), c2 = 1 - fabsf(b[k] * 2 - 1);
+      a[k] = (Smooth(0.80f, 0.97f, c1) * 0.6f + Smooth(0.82f, 0.98f, c2) * 0.4f) * shallow[k] * 0.22f;
+    }
+    for (int k = 0; k < n; k++) {
       // dove il fondale scende: una linea scura morbida
-      float edge = 1 - fabsf(sf - 0.5f) * 2;
-      if (s[5] && edge > 0.5f) {
-        float e = 1 - 0.16f * HdFx_Smooth(0.5f, 1, edge);
-        r *= e, g *= e, b *= e;
+      b[k] = 1 - 0.16f * Smooth(0.5f, 1, FloatMin(sf[k], 1 - sf[k]) * 2);
+    }
+    for (int ch = 0; ch < 3; ch++)
+      for (int k = 0; k < n; k++)
+        col[ch][k] = (col[ch][k] + (light[ch][k] - col[ch][k]) * a[k]) * b[k];
+  }
+  // macchie chiare che scorrono piano (come i riflessi del cielo di Four Swords)
+  // e increspature leggere
+  NoiseRow(a, wx, n, 1 / 46.0f, t * 0.0040f, 0, wy * (1 / 46.0f) + t * 0.0025f);
+  NoiseRow(b, wx, n, 1 / 17.0f, -(t * 0.0060f), 0, wy * (1 / 17.0f) + t * 0.0015f);
+  NoiseRow(c, wx, n, 0.11f, 0, 0, wy * 0.11f + t * 0.01f);
+  for (int k = 0; k < n; k++) {
+    a[k] = Smooth(0.52f, 0.64f, a[k] * 0.65f + b[k] * 0.35f) * (0.35f + 0.65f * deep[k]) * (1 - shallow[k]);
+    c[k] = wx[k] * 0.31f + wy * 0.13f + t * 0.07f + 6.0f * c[k];
+  }
+  SinRow(c, n);
+  for (int ch = 0; ch < 3; ch++)
+    for (int k = 0; k < n; k++)
+      col[ch][k] = col[ch][k] + mean[ch][k] * 0.10f * a[k] + c[k] * 2;
+  // corrente: strisce chiare allungate che vanno con l'acqua
+  if (s->flow || s->vflow) {  // (south: the same streaks, lengthwise along the current)
+    float x1 = s->flow ? 22.0f : 3.5f, y1 = s->flow ? 3.5f : 22.0f, x2 = s->flow ? 9.0f : 2.5f, y2 = s->flow ? 2.5f : 9.0f;
+    NoiseRow(a, wx, n, 1 / x1, 0, 0, wy * (1 / y1));
+    NoiseRow(b, wx, n, 1 / x2, 0, s->flow ? 0 : 17.0f, wy * (1 / y2) + (s->flow ? 17 : 0));
+    for (int k = 0; k < n; k++)
+      a[k] = Smooth(0.55f, 0.70f, a[k] * 0.7f + b[k] * 0.3f) * 0.38f;
+    for (int ch = 0; ch < 3; ch++)
+      for (int k = 0; k < n; k++)
+        col[ch][k] += (light[ch][k] - col[ch][k]) * a[k];
+  }
+  // nei labirinti l'acqua profonda e' trasparente come nel gioco originale:
+  // si vede il fondo, il pavimento senza l'acqua del gioco (FloorColor).
+  // Quanta e' profonda nel quadrato della media, cosi' non c'e' uno scalino
+  if (j->see_floor || g_see_mixed) {
+    for (int k = 0; k < s->n; k++) {
+      if (!known[k] || !(j->see_floor || SeeFloorAt(s->x[k], y)))
+        continue;
+      // un po' scura: il fondo si intravede (meno limpida)
+      float deepf = HdFx_Clamp01((known[k] - low[k]) * (1.0f / count[k])), dark = 1 - 0.18f * deepf;
+      uint32 fc = FloorColor(s->x[k] - j->ext + j->cam_x, y + j->cam_y);
+      float r = col[0][k], g = col[1][k], bl = col[2][k];
+      // only the floor's light and shade, not its colour: the game's pixel
+      // has it already, and a brown floor turned the blue water grey
+      if (fc != kNoFloor) {
+        float fl = (fc >> 16 & 0xff) * 0.3f + (fc >> 8 & 0xff) * 0.59f + (fc & 0xff) * 0.11f;
+        float dl = (fl - (r * 0.3f + g * 0.59f + bl * 0.11f)) * (0.35f * deepf);
+        r += dl, g += dl, bl += dl;
       }
-      // macchie chiare che scorrono piano (come i riflessi del cielo di Four Swords)
-      float n = Noise(wx * (1 / 46.0f) + t * 0.0040f, wy * (1 / 46.0f) + t * 0.0025f) * 0.65f +
-                Noise(wx * (1 / 17.0f) - t * 0.0060f, wy * (1 / 17.0f) + t * 0.0015f) * 0.35f;
-      float patch = HdFx_Smooth(0.52f, 0.64f, n) * (0.35f + 0.65f * deep) * (1 - shallow);
-      r += br * 0.10f * patch, g += bg * 0.10f * patch, b += bb * 0.10f * patch;
-      // increspature leggere
-      float sh = sinf(wx * 0.31f + wy * 0.13f + t * 0.07f + 6.0f * Noise(wx * 0.11f, wy * 0.11f + t * 0.01f)) * 2;
-      r += sh, g += sh, b += sh;
-      // corrente: strisce chiare allungate che vanno con l'acqua
-      if (flow) {
-        float sn = Noise(wx * (1 / 22.0f), wy * (1 / 3.5f)) * 0.7f + Noise(wx * (1 / 9.0f), wy * (1 / 2.5f) + 17) * 0.3f;
-        float st = HdFx_Smooth(0.55f, 0.70f, sn) * 0.38f;
-        r += (lr - r) * st, g += (lg - g) * st, b += (lb - b) * st;
-      } else if (vflow) {  // the same streaks, lengthwise along the current
-        float sn = Noise(wx * (1 / 3.5f), wy * (1 / 22.0f)) * 0.7f + Noise(wx * (1 / 2.5f) + 17, wy * (1 / 9.0f)) * 0.3f;
-        float st = HdFx_Smooth(0.55f, 0.70f, sn) * 0.38f;
-        r += (lr - r) * st, g += (lg - g) * st, b += (lb - b) * st;
-      }
-      // nei labirinti l'acqua profonda e' trasparente come nel gioco originale:
-      // si vede il fondo, il pavimento senza l'acqua del gioco (FloorColor).
-      // Quanta e' profonda nel quadrato della media, cosi' non c'e' uno scalino
-      if ((see_floor || (g_see_mixed && SeeFloorAt(i))) && s[5]) {
-        // un po' scura: il fondo si intravede (meno limpida)
-        float deepf = HdFx_Clamp01((float)(s[5] - s[4]) * inv), a = 0.35f * deepf, dark = 1 - 0.18f * deepf;
-        uint32 c = FloorColor((int)px, (int)wy0);
-        // only the floor's light and shade, not its colour: the game's pixel
-        // has it already, and a brown floor turned the blue water grey
-        if (c != kNoFloor) {
-          float fl = (c >> 16 & 0xff) * 0.3f + (c >> 8 & 0xff) * 0.59f + (c & 0xff) * 0.11f;
-          float dl = (fl - (r * 0.3f + g * 0.59f + b * 0.11f)) * a;
-          r += dl, g += dl, b += dl;
+      col[0][k] = r * dark, col[1][k] = g * dark, col[2][k] = bl * dark;
+    }
+  }
+  // negli specchi d'acqua piccoli (fontane delle statue) le macchie non si
+  // vedono: righe chiare che scorrono, come l'acqua che si muove
+  if (any_small) {
+    NoiseRow(a, wx, n, 0.25f, 0, 0, wy * 0.25f - t * 0.02f);
+    for (int k = 0; k < n; k++)
+      a[k] = wy * 0.9f - t * 0.20f + wx[k] * 0.35f + a[k] * 3;
+    SinRow(a, n);
+    for (int k = 0; k < n; k++)
+      a[k] = Smooth(0.35f, 0.9f, a[k]) * (1 - Smooth(25, 60, amount[k]));
+    for (int ch = 0; ch < 3; ch++)
+      for (int k = 0; k < n; k++)
+        col[ch][k] += (light[ch][k] - col[ch][k]) * a[k] * 0.7f;
+  }
+
+  // schiuma: fascia vicino alla riva e increspature che se ne allontanano
+  // (oltre 15 pixel dalla riva fascia e increspature sono zero: al largo
+  // non si calcolano, e' la maggior parte dell'acqua)
+  int shore[kPieceW], m = 0;
+  for (int k = 0; k < s->n; k++)
+    if (s->dist[k] < 15 * kDistUnit)
+      shore[m++] = k;
+  if (m) {
+    float d[kPieceW], nx[kPieceW], width[kPieceW], foam[kPieceW];
+    for (int k = 0; k < m; k++)
+      nx[k] = wx[shore[k]], d[k] = (float)s->dist[shore[k]] / kDistUnit;
+    int m4 = m;
+    for (; m4 & 3; m4++)
+      nx[m4] = nx[m4 - 1], d[m4] = d[m4 - 1];
+    NoiseRow(a, nx, m4, 0.1f, 0, 0, wy * 0.1f);
+    for (int k = 0; k < m4; k++)
+      width[k] = t * 0.045f + a[k] * 6.283f;
+    SinRow(width, m4);
+    // the same width everywhere, as in the Light World (the black foam
+    // of the Dark World coast was 1.2 times wider)
+    for (int k = 0; k < m4; k++) {
+      width[k] = 2.0f + 0.9f * width[k];
+      foam[k] = (1 - Smooth(width[k] - 1.0f, width[k] + 1.3f, d[k])) * 0.85f;
+    }
+    // al chiuso niente increspature: nelle vasche strette si spezzavano in
+    // archi chiari che sembravano le onde dello SNES (sotto le bocche)
+    if (j->outdoors) {
+      NoiseRow(a, nx, m, 1 / 22.0f, 0, 0, wy * (1 / 22.0f));
+      NoiseRow(b, nx, m, 0.2f, t * 0.01f, 0, wy * 0.2f);
+      for (int k = 0; k < m; k++) {
+        float ph = t * 0.012f + a[k] * 2;
+        ph -= (float)(int)ph;  // (never below 0)
+        float dd = d[k] - (width[k] + 1.5f + ph * 8);
+        if (dd > -4 && dd < 4 && b[k] > 0.30f) {
+          float ring = (1 - ph) * expf(-dd * dd * 0.9f) * 0.45f * HdFx_Smooth(0.30f, 0.60f, b[k]);
+          if (ring > foam[k]) foam[k] = ring;
         }
-        r *= dark, g *= dark, b *= dark;
       }
-      // negli specchi d'acqua piccoli (fontane delle statue) le macchie non si
-      // vedono: righe chiare che scorrono, come l'acqua che si muove
-      float small = 1 - HdFx_Smooth(25, 60, amount);
-      if (small > 0) {
-        float fl = sinf(wy * 0.9f - t * 0.20f + wx * 0.35f + Noise(wx * 0.25f, wy * 0.25f - t * 0.02f) * 3);
-        float hl = HdFx_Smooth(0.35f, 0.9f, fl) * small;
-        r += (lr - r) * hl * 0.7f, g += (lg - g) * hl * 0.7f, b += (lb - b) * hl * 0.7f;
-      }
-      // schiuma: fascia vicino alla riva e increspature che se ne allontanano
-      // (oltre 15 pixel dalla riva fascia e increspature sono zero: al largo
-      // non si calcolano, e' la maggior parte dell'acqua)
+    }
+    // Mondo Oscuro vicino alla riva nera della scogliera: la stessa schiuma
+    // del Mondo Chiaro, ma nera e piena (le piante nell'acqua restano col
+    // filo chiaro)
+    // nel Mondo Oscuro all'aperto la schiuma e' sempre nera, come quella
+    // bianca del Mondo Chiaro (prima vicino ai bordi a caselle: a meta' riva
+    // si passava a quella chiara)
+    bool dark_foam = j->dark_shore;
+    for (int k = 0; k < m; k++) {
+      int at = shore[k];
+      float br = mean[0][at], bg = mean[1][at], bb = mean[2][at];
       // meno schiuma sull'acqua marrone e su quella verde delle paludi (nel
       // Mondo Oscuro le piante nell'acqua sono tante: la schiuma attorno a
       // ognuna schiariva tutta la palude), solo un filo chiaro sulla verde
-      float blue = HdFx_Clamp01(fminf((bb - br) / 70 + 0.35f, (bb - bg) / 60 + 0.6f));
-      float green = HdFx_Clamp01((bg - bb) / 40);
-      if (blue < 0.3f * green)
-        blue = 0.3f * green;
-      // Mondo Oscuro vicino alla riva nera della scogliera: la stessa schiuma
-      // del Mondo Chiaro, ma nera e piena (le piante nell'acqua restano col
-      // filo chiaro)
-      // nel Mondo Oscuro all'aperto la schiuma e' sempre nera, come quella
-      // bianca del Mondo Chiaro (prima vicino ai bordi a caselle: a meta' riva
-      // si passava a quella chiara)
-      bool dark_foam = dark_shore && d < 15;
-      float foam = 0;
-      if (d < 15) {
-        float nw = Noise(wx * 0.1f, wy * 0.1f);
-        // the same width everywhere, as in the Light World (the black foam
-        // of the Dark World coast was 1.2 times wider)
-        float fw = 2.0f + 0.9f * sinf(t * 0.045f + nw * 6.283f);
-        foam = (1 - HdFx_Smooth(fw - 1.0f, fw + 1.3f, d)) * 0.85f;
-        float ph = t * 0.012f + Noise(wx * (1 / 22.0f), wy * (1 / 22.0f)) * 2;
-        ph -= floorf(ph);
-        float rr = fw + 1.5f + ph * 8, dd = d - rr;
-        // al chiuso niente increspature: nelle vasche strette si spezzavano in
-        // archi chiari che sembravano le onde dello SNES (sotto le bocche)
-        if (j->outdoors && dd > -4 && dd < 4) {
-          float ring = (1 - ph) * expf(-dd * dd * 0.9f) * 0.45f *
-                       HdFx_Smooth(0.30f, 0.60f, Noise(wx * 0.2f + t * 0.01f, wy * 0.2f));
-          if (ring > foam) foam = ring;
-        }
-      }
+      float blue = HdFx_Clamp01(FloatMin((bb - br) / 70 + 0.35f, (bb - bg) / 60 + 0.6f));
+      blue = FloatMax(blue, 0.3f * HdFx_Clamp01((bg - bb) / 40));
       // poca schiuma negli specchi d'acqua piccoli (l'acqua delle statue):
       // amount e' quanta acqua c'e' nel quadrato della media (225 pixel)
-      foam *= (dark_foam ? 1.0f : blue) * (0.2f + 0.8f * HdFx_Smooth(50, 150, amount));
+      float f = foam[k] * ((dark_foam ? 1.0f : blue) * (0.2f + 0.8f * HdFx_Smooth(50, 150, amount[at])));
       if (g_night)
-        foam *= 0.45f;  // di notte la schiuma non spicca bianca sull'acqua scura
+        f *= 0.45f;  // di notte la schiuma non spicca bianca sull'acqua scura
       // schiuma chiara con la tinta dell'acqua (bianco azzurro in Hyrule,
       // bianco verde nel Mondo Oscuro), quella nera appena con la tinta
       float fr = br + (255 - br) * 0.80f, fg = bg + (255 - bg) * 0.80f, fb = bb + (255 - bb) * 0.80f;
       if (dark_foam)
         fr = br * 0.12f + 6, fg = bg * 0.12f + 2, fb = bb * 0.12f;
-      r += (fr - r) * foam, g += (fg - g) * foam, b += (fb - b) * foam;
-      float k[3];
-      LightRatio(row[x], pre[x], k);
-      row[x] = LitColor(r, g, b, k);
+      col[0][at] += (fr - col[0][at]) * f, col[1][at] += (fg - col[1][at]) * f, col[2][at] += (fb - col[2][at]) * f;
+    }
+  }
+
+  // the light: as it was on the game's pixel (LightRatio); mostly there is none
+  uint32 *row = (uint32 *)(j->pixels + y * j->pitch);
+  const uint32 *pre = g_pre + y * g_stride;
+  uint32 changed = 0;
+  for (int k = 0; k < s->n; k++)
+    changed |= (row[s->x[k]] ^ pre[s->x[k]]) & 0xffffff;
+  if (changed || g_light_sub) {
+    for (int k = 0; k < s->n; k++) {
+      float lk[3];
+      LightRatio(row[s->x[k]], pre[s->x[k]], lk);
+      for (int ch = 0; ch < 3; ch++)
+        col[ch][k] = col[ch][k] * lk[ch] - g_light_sub;
+    }
+  }
+  int out[kPieceW];
+  for (int k = 0; k < n; k++)
+    out[k] = kLayerWater << 24 | ToByte(col[0][k]) << 16 | ToByte(col[1][k]) << 8 | ToByte(col[2][k]);
+  for (int k = 0; k < s->n; k++)
+    row[s->x[k]] = out[k];
+}
+
+// Row y of the water pixels of a piece from x0 to x1, with the sums of the
+// 2r+1 rows around, by column (sum, from x0 - r)
+static void PaintPieceRow(const PaintJob *j, const BlurRow *sum, int x0, int x1, int y) {
+  enum { r = kBlurRadius, kSide = 2 * kBlurRadius + 1 };
+  const uint8 *kind = g_kind + y * g_stride, *nearness = g_near + y * g_stride;
+  int qy = IntMin(y + r, j->h - 1) - IntMax(y - r, 0) + 1;
+  WaterRow s;
+  s.n = 0, s.flow = 0, s.vflow = false;
+  uint64 colour = 0;
+  uint32 depth = 0;
+  for (int k = 0; k < 2 * r; k++)
+    colour += sum->colour[k], depth += sum->depth[k];
+  for (int x = x0; x < x1; x++) {
+    int o = x - x0;
+    colour += sum->colour[o + 2 * r], depth += sum->depth[o + 2 * r];
+    if (kind[x] == 1) {
+      if (!j->outdoors) {
+        int wx = x - j->ext + j->cam_x, wy = y + j->cam_y, flow = FlowAt(wx, wy);
+        // (in a scroll the room left keeps its own current: its streaks went)
+        bool here = !HdFx_DungeonPassing() || InLoadedRoom(wx, wy);
+        bool vflow = !flow && (here ? dung_hdr_collision_2 == 8 : j->old_vflow);
+        if (s.n && (flow != s.flow || vflow != s.vflow))
+          PaintWaterRow(j, &s, y), s.n = 0;
+        s.flow = flow, s.vflow = vflow;
+      }
+      int k = s.n++;
+      s.x[k] = x, s.dist[k] = g_near_cap - nearness[x];
+      s.colour[k] = colour, s.depth[k] = depth;
+      int qx = IntMin(x + r, j->w - 1) - IntMax(x - r, 0) + 1;
+      s.off[k] = kSide * kSide - qx * qy;
+    }
+    colour -= sum->colour[o], depth -= sum->depth[o];
+  }
+  PaintWaterRow(j, &s, y);
+}
+
+static bool RowHasWater(int y, int x0, int x1) {
+  unsigned m = 0;
+  for (int x = x0; x < x1; x += kGroup)
+    m |= GroupBits(GroupIs(g_kind + y * g_stride + x, 1));
+  return m != 0;
+}
+
+// The row b added to the sums, the row a taken away
+static void SlideSums(uint64 *__restrict sum, const uint64 *__restrict b, const uint64 *__restrict a, int n) {
+  for (int k = 0; k < n; k++)
+    sum[k] += b[k] - a[k];
+}
+
+static void SlideDepths(uint32 *__restrict sum, const uint32 *__restrict b, const uint32 *__restrict a, int n) {
+  for (int k = 0; k < n; k++)
+    sum[k] += b[k] - a[k];
+}
+
+static void PaintPieces(void *ctx, int part, int begin, int end) {
+  const PaintJob *j = (const PaintJob *)ctx;
+  enum { r = kBlurRadius, kRows = 2 * kBlurRadius + 1 };
+  uint32 wave_colour = g_num_water_colors ? g_water_colors[0] : 0;
+  for (int p = begin; p < end; p++) {
+    int x0 = p % j->pieces_x * kPieceW, y0 = p / j->pieces_x * kPieceH;
+    int x1 = IntMin(x0 + kPieceW, j->w), y1 = IntMin(y0 + kPieceH, j->h), n = x1 - x0 + 2 * r;
+    while (y0 < y1 && !RowHasWater(y0, x0, x1))
+      y0++;
+    while (y0 < y1 && !RowHasWater(y1 - 1, x0, x1))
+      y1--;
+    if (y0 == y1)
+      continue;
+    // the last rows read, one after the other in a circle, and their sums
+    BlurRow rows[kRows + 1], sum;
+    memset(&sum, 0, sizeof(sum));
+    memset(rows, 0, sizeof(rows));
+    for (int y = y0 - r; y < y1 + r; y++) {
+      // (one more than the square, for the row that goes)
+      BlurRow *b = &rows[(y - y0 + r) % (kRows + 1)], *a = &rows[(y - y0 + r + 1) % (kRows + 1)];
+      if (y >= 0 && y < j->h)
+        ReadBlurRow(b, y * g_stride + x0 - r, n, wave_colour);
+      else
+        memset(b, 0, sizeof(*b));
+      SlideSums(sum.colour, b->colour, a->colour, n);
+      SlideDepths(sum.depth, b->depth, a->depth, n);
+      if (y - r >= y0 && RowHasWater(y - r, x0, x1))
+        PaintPieceRow(j, &sum, x0, x1, y - r);
     }
   }
 }
@@ -2564,46 +3213,150 @@ static void PaintWaterRows(void *ctx, int part, int y0, int y1) {
 // illuminata e quella di prima, medio in un quadrato di 7 pixel della
 // cascata. Pixel per pixel le luci che si sommano facevano risaltare il
 // disegno del getto originale (strisce scure e puntini azzurri)
+static void FallLight(const uint8 *pixels, int pitch, int w, int h, int x, int y, float *k) {
+  int a[3] = { 0 }, b[3] = { 0 }, n = 0;
+  for (int yy = IntMax(y - 3, 0); yy <= IntMin(y + 3, h - 1); yy++) {
+    const uint32 *row = (const uint32 *)(pixels + yy * pitch), *pre = g_pre + yy * g_stride;
+    const uint8 *kind = g_kind + yy * g_stride;
+    for (int xx = IntMax(x - 3, 0); xx <= IntMin(x + 3, w - 1); xx++) {
+      if (kind[xx] != 2)
+        continue;
+      for (int c = 0; c < 3; c++)
+        a[c] += row[xx] >> (16 - 8 * c) & 0xff, b[c] += pre[xx] >> (16 - 8 * c) & 0xff;
+      n++;
+    }
+  }
+  for (int c = 0; c < 3; c++) {
+    float lit = a[c] + n * g_light_sub, was = (float)b[c], v = (lit + 6 * n) / (was + 6 * n);
+    if (lit < 6 * n && lit < was)
+      v *= lit / (6 * n);  // nel buio la cascata resta nera (LightRatio)
+    k[c] = v > 4 ? 4 : v;
+  }
+}
+
+static inline bool IsFall(int i) {
+  return g_kind[i] == 2 || g_kind[i] == 6;
+}
+
+typedef struct FallJob {
+  uint8 *pixels;
+  int pitch, w, h, cam_x, cam_y, ext;
+  float t, r, g, b;  // the mean colour
+  bool outdoors, dark, lit;
+} FallJob;
+
+// A column of waterfall, from top to bottom
+static void PaintFallColumn(const FallJob *j, int x, int top, int bottom, bool foot, const float *light) {
+  float t = j->t, wx = (float)(x - j->ext + j->cam_x);
+  float speed = 2.2f + Rnd((int)wx >> 1, 77) * 1.2f;
+  for (int yy = top; yy <= bottom; yy++) {
+    int i = yy * g_stride + x;
+    if (g_kind[i] != 2)
+      continue;  // coperto da HUD o sprite
+    uint32 *p = (uint32 *)(j->pixels + yy * j->pitch) + x;
+    float wy = (float)(yy + j->cam_y);
+    float v = wy - t * speed;
+    float s1 = Noise(wx * (1 / 2.3f), v * (1 / 15.0f)), s2 = Noise(wx * (1 / 5.0f) + 13, v * (1 / 34.0f));
+    float st = HdFx_Smooth(0.45f, 0.85f, s1 * 0.6f + s2 * 0.4f);
+    // ai lati della colonna la cascata e' piu' scura (tonda)
+    int l = 0, rgt = 0;
+    while (l < 6 && IsFall(i - l - 1)) l++;
+    while (rgt < 6 && IsFall(i + rgt + 1)) rgt++;
+    float side = 0.72f + 0.28f * HdFx_Smooth(0, 6, (float)(l < rgt ? l : rgt));
+    float r = j->r * side, g = j->g * side, b = j->b * side;
+    float a = st * 0.75f;
+    // nel Mondo Oscuro le cascate sono nere e verdi: striature, bordo
+    // della cima e schiuma vanno verso il nero (come la schiuma della riva)
+    float wr = 228, wg = 240, wb = 255;
+    if (j->dark)
+      wr = r * 0.12f + 6, wg = g * 0.12f + 2, wb = b * 0.12f;
+    r += (wr - r) * a, g += (wg - g) * a, b += (wb - b) * a;
+    // bordo chiaro nella cima vera (caselle 0x1ca-0x1cb), non sul bordo
+    // dello schermo o dell'area (Cascata dei Desideri); schiuma in fondo
+    float fby = (float)(bottom - yy);
+    int lip_top = j->outdoors ? LipTop(x, yy, j->cam_x, j->cam_y, j->ext) : -1;
+    if (lip_top >= 0) {
+      float lip = 1 - HdFx_Smooth(0, 6, wy - lip_top);
+      if (j->dark)
+        r += (r * 0.12f + 6 - r) * lip * 0.7f, g += (g * 0.12f + 2 - g) * lip * 0.7f, b += (b * 0.12f - b) * lip * 0.7f;
+      else
+        r += (245 - r) * lip * 0.7f, g += (250 - g) * lip * 0.7f, b += (255 - b) * lip * 0.7f;
+    }
+    if (foot && fby < 7) {
+      float f = (1 - HdFx_Smooth(0, 7, fby)) * (0.55f + 0.45f * Noise(wx * 0.3f, wy * 0.3f - t * 0.1f));
+      if (j->dark)
+        r += (r * 0.12f + 6 - r) * f, g += (g * 0.12f + 2 - g) * f, b += (b * 0.12f - b) * f;
+      else
+        r += (240 - r) * f, g += (246 - g) * f, b += (255 - b) * f;
+    }
+    if (light)
+      *p = LitColor(r, g, b, &light[(yy - top) * 3]);
+    else
+      *p = PackColor(r, g, b, kLayerWater);
+  }
+}
+
+// 3: cascate. The light of all of them first: the painting covers what it reads
 static float *g_fall_k;
 static int g_fall_k_cap;
 
-static bool FallLight(const uint8 *pixels, int pitch, int w, int h) {
-  if (w * h > g_fall_k_cap) {
-    float *k = realloc(g_fall_k, (size_t)w * h * 3 * sizeof(float));
-    if (!k)
-      return false;
-    g_fall_k = k, g_fall_k_cap = w * h;
-  }
+static void PaintFalls(const FallJob *j) {
+  int w = j->w, h = j->h, bottom_y = 0, top_y = h, n = 0;
+  bool lit = false;
   for (int y = 0; y < h; y++) {
-    for (int x = 0; x < w; x++) {
-      int i = y * w + x;
-      if (g_kind[i] != 2)
-        continue;
-      float a[3] = { 0 }, b[3] = { 0 };
-      int n = 0;
-      for (int yy = y - 3; yy <= y + 3; yy++) {
-        if (yy < 0 || yy >= h)
-          continue;
-        const uint32 *row = (const uint32 *)(pixels + yy * pitch);
-        for (int xx = x - 3; xx <= x + 3; xx++) {
-          int ii = yy * w + xx;
-          if (xx < 0 || xx >= w || g_kind[ii] != 2)
-            continue;
-          uint32 lit = row[xx], pre = g_pre[ii];
-          for (int c = 0; c < 3; c++)
-            a[c] += (lit >> (16 - 8 * c) & 0xff) + g_light_sub, b[c] += pre >> (16 - 8 * c) & 0xff;
-          n++;
-        }
-      }
-      for (int c = 0; c < 3; c++) {
-        float v = (a[c] + 6 * n) / (b[c] + 6 * n);
-        if (a[c] < 6 * n && a[c] < b[c])
-          v *= a[c] / (6 * n);  // nel buio la cascata resta nera (LightRatio)
-        g_fall_k[i * 3 + c] = v > 4 ? 4 : v;
+    const uint32 *row = (const uint32 *)(j->pixels + y * j->pitch), *pre = g_pre + y * g_stride;
+    for (int x = 0; x < w; x += kGroup) {
+      int i = y * g_stride + x;
+      unsigned m = GroupBits(GroupOr(GroupIs(g_kind + i, 2), GroupIs(g_kind + i, 6)));
+      if (m)
+        top_y = IntMin(top_y, y), bottom_y = y + 1;
+      for (; m; m &= m - 1, n++) {
+        int xx = x + LowestBit(m);
+        lit |= ((row[xx] ^ pre[xx]) & 0xffffff) != 0;
       }
     }
   }
-  return true;
+  lit |= g_light_sub != 0;
+  if (lit && n > g_fall_k_cap) {
+    float *k = realloc(g_fall_k, n * 3 * sizeof(float));
+    if (!k)
+      return;
+    g_fall_k = k, g_fall_k_cap = n;
+  }
+  // by column, the light first and the painting then, in the same order
+  for (int pass = lit ? 0 : 1; pass < 2; pass++) {
+    int at = 0;
+    for (int x = 0; x < w; x++) {
+      int top = -1;
+      for (int y = top_y; y <= bottom_y; y++) {
+        bool in = y < bottom_y && IsFall(y * g_stride + x);
+        if (in && top < 0)
+          top = y;
+        if (in && !pass) {
+          if (g_kind[y * g_stride + x] == 2)
+            FallLight(j->pixels, j->pitch, w, h, x, y, &g_fall_k[at * 3]);
+          at++;
+        }
+        if (in || top < 0)
+          continue;
+        // colonna di cascata da top a y-1
+        int bottom = y - 1, below = (bottom + 1) * g_stride + x;
+        // il piede vero: sotto la colonna c'e' acqua. Ai bordi diagonali la
+        // colonna finisce contro la roccia: niente schiuma ne' nebbia (prima
+        // la nebbia copriva la roccia accanto alla cima, dietro i cuori)
+        bool foot = bottom < h - 1 && (g_kind[below] == 1 || g_kind[below] == 7);
+        if (pass) {
+          PaintFallColumn(j, x, top, bottom, foot, lit ? &g_fall_k[at * 3] : NULL);
+          at += y - top;
+          // base della cascata: punto della nebbia, ogni 4 colonne
+          int wx = x - j->ext + j->cam_x;
+          if (foot && (wx & 3) == 0 && g_num_bases < kMaxBases)
+            g_base_x[g_num_bases] = wx, g_base_y[g_num_bases++] = bottom + j->cam_y;
+        }
+        top = -1;
+      }
+    }
+  }
 }
 
 static uint8 g_last_frame;
@@ -2616,6 +3369,20 @@ static float g_vflow_y;
 // Speed of the current of the room being left (0 none), kept from before the
 // scroll: the new room's header takes its place as the scroll starts
 static float g_old_vspeed;
+// Dark World: the steps look also at the cells of the shore, wherever they are
+static void WetShoreCells(int w, int h, int cam_x, int cam_y, int ext) {
+  int left = ((cam_x - ext) & ~7) - (cam_x - ext) - kCellMargin * 8, top = (cam_y & ~7) - cam_y - kCellMargin * 8;
+  for (int cy = 0; cy < g_ncy; cy++)
+    for (int cx = 0; cx < g_ncx; cx++) {
+      if (!g_cell_border[cy][cx])
+        continue;
+      int x0 = IntMax(left + cx * 8, 0), y0 = IntMax(top + cy * 8, 0);
+      int x1 = IntMin(left + cx * 8 + 7, w - 1), y1 = IntMin(top + cy * 8 + 7, h - 1);
+      for (int y = y0 / kWetSide; y0 <= y1 && y <= y1 / kWetSide; y++)
+        for (int x = x0 / kWetSide; x0 <= x1 && x <= x1 / kWetSide; x++)
+          g_wet[y * g_wet_nx + x] = true;
+    }
+}
 
 void HdWater_Apply(uint8 *pixels, int pitch, int width, int height, int bias_x, int bias_y) {
   int mod;
@@ -2687,9 +3454,10 @@ void HdWater_Apply(uint8 *pixels, int pitch, int width, int height, int bias_x, 
   // under them as under the sprites, they made a shore and a hole in it
   bool hud_holes = HdFx_EndingScene() != 0;
   ClassJob cj = { pixels, pitch, w, cam_x, cam_y, ext, outdoors, falls, outside_area, left_area, stream, hud_holes };
-  HdPar_For(ClassifyRows, &cj, h);
-  g_spr_src_ready = false;  // g_spr is new: the first fill looks for the sources
-  FillSpriteHoles(w, h);
+  MakePlainTables();
+  // one more thread for every 60000 pixels: to wake one costs too, and the
+  // game's frame alone is not worth many
+  HdPar_ForMax(ClassifyRows, &cj, h, w * h / (kPixelsPerThread * 3));
   int n_water = 0, n_fall = 0;
   float fall_sum[3] = { 0 };
   for (int p = 0; p < kHdParMaxParts; p++) {
@@ -2703,6 +3471,10 @@ void HdWater_Apply(uint8 *pixels, int pitch, int width, int height, int bias_x, 
     DrawMist(pixels, pitch, width, height, cam_x, cam_y, ext, outdoors && DarkWorldShown());
     return;
   }
+  FindHoles(w, h);
+  FillSpriteHoles();
+  if (!FindWetSquares(w, h))
+    return;
   // la riva vera, pixel per pixel: vicino all'acqua marcata (12 pixel) i
   // colori dell'acqua sono acqua anche nelle caselle di riva; nell'acqua
   // marcata i colori piu' scuri di quelli dell'acqua sono le linee della riva
@@ -2729,7 +3501,7 @@ void HdWater_Apply(uint8 *pixels, int pitch, int width, int height, int bias_x, 
   if (dark_shore) {
     MarkDarkShoreCells();
     FindSmallIslands();
-    g_isl_w = w, g_isl_cam_x = cam_x, g_isl_cam_y = cam_y, g_isl_ext = ext;
+    WetShoreCells(w, h, cam_x, cam_y, ext);
   }
   // With see_floor the shore does not change before the painting (only
   // KeepSpritesOverWater, which turns 1 into 7, not a seed): the distance for
@@ -2738,7 +3510,7 @@ void HdWater_Apply(uint8 *pixels, int pitch, int width, int height, int bias_x, 
   bool dist_done = n_water && see_floor;
   if (n_water) {
     ComputeDistance(w, h, 2, 3, dist_done ? 27 : 5);
-    FindWaterColors(w * h, n_water, !outdoors && !see_floor, outdoors && DarkWorldShown());
+    FindWaterColors(w, h, n_water, !outdoors && !see_floor, outdoors && DarkWorldShown());
   }
   if (n_water && !see_floor) {
     // nelle caselle d'acqua della riva i pixel che non sono acqua (linee della
@@ -2747,28 +3519,33 @@ void HdWater_Apply(uint8 *pixels, int pitch, int width, int height, int bias_x, 
     // schiuma dove non c'e' niente)
     // solo nel Mondo Oscuro: nel Mondo Chiaro la base nera ondulata delle
     // scogliere resta coperta dall'acqua, come prima
-    if (outdoors && DarkWorldShown()) {
-      AnimShorePixels(w, h, cam_x, cam_y, ext);
-      FillSpriteHoles(w, h);
-      ComputeDistance(w, h, 2, 3, 5);  // con la riva cambiata da AnimShorePixels
-    }
-    ShoreJob sj = { 0, 0, 0, outdoors, w, cam_x, cam_y, ext };
-    HdPar_For(ShorePixels, &sj, w * h);
-    if (outdoors)
-      GrowShore(w, h);
-    FillSpriteHoles(w, h);
     // nella stanza della diga pareti, pilastri e muri hanno colori vicini a
     // quelli dell'acqua: la riva si cerca solo vicino e con i colori giusti
-    bool near = outdoors || FloodRoom();
-    int reach_px = near ? 12 : 48;
+    bool close = outdoors || FloodRoom();
+    int reach_px = close ? 12 : 48;
+    if (dark_shore)
+      FindShoreBand();
+    LookJob lj = { close ? 0 : 48, dark_shore, g_have_band, g_last_band };
+    MarkColors(w, h, &lj);
+    if (dark_shore)
+      MarkIslandRings(w, h, cam_x, cam_y, ext);
+    if (outdoors && DarkWorldShown()) {
+      AnimShorePixels(w, h, cam_x, cam_y, ext);
+      FillSpriteHoles();
+      ComputeDistance(w, h, 2, 3, 5);  // con la riva cambiata da AnimShorePixels
+    }
+    ShoreJob sj = { reach_px * kDistUnit, lj.tol, outdoors, cam_x, cam_y, ext };
+    ShoreLinePixels(&sj, w, h);
+    if (outdoors)
+      GrowShore(w, h);
+    FillSpriteHoles();
     ComputeDistance(w, h, 1, 1, reach_px + 1);
-    sj.pass = 1, sj.reach = reach_px * kDistUnit, sj.tol = near ? 0 : 48;
-    HdPar_For(ShorePixels, &sj, w * h);
+    ShorePixels(&sj, w, h);
     if (outdoors)
       GrowBluishWater(w, h);
     // nella stanza della diga i puntini del disegno sotto l'acqua facevano
     // tanti scogli di pochi pixel con la schiuma attorno
-    if (near)
+    if (close)
       FillSmallIslands(w, h);
     // senza cascate (g_kind 2) non c'e' niente da riempire
     if (outdoors && DarkWorldShown() && n_fall)
@@ -2778,99 +3555,31 @@ void HdWater_Apply(uint8 *pixels, int pitch, int width, int height, int bias_x, 
     }
     // only here: without the steps above the fill would repeat the first one
     // (it reads only real pixels and writes only sprite pixels)
-    FillSpriteHoles(w, h);
+    FillSpriteHoles();
   }
   KeepSpritesOverWater(w, h, ext);
   // fino a 27 pixel: piu' in la' l'acqua e' gia' "al largo" (deep = 1)
   if (!dist_done)
     ComputeDistance(w, h, 2, 3, 27);
-  BlurWater(w, h);
-
   // 1 e 2: acqua
   if (g_num_see_through)
     SeeThroughLight(pixels, pitch, w, h);
+  if (!g_deep_at[1])
+    for (int i = 0; i < (int)countof(g_deep_at); i++)
+      g_deep_at[i] = HdFx_Smooth(0, 26, (float)i / kDistUnit);
   PaintJob pj = { pixels, pitch, w, h, cam_x, cam_y, ext, t, outdoors, see_floor, dark_shore, g_vflow_y,
-                  player_is_indoors && HdFx_DungeonPassing() && g_old_vspeed != 0 };
-  HdPar_For(PaintWaterRows, &pj, h);
+                  player_is_indoors && HdFx_DungeonPassing() && g_old_vspeed != 0, (w + kPieceW - 1) / kPieceW };
+  HdPar_ForMax(PaintPieces, &pj, pj.pieces_x * ((h + kPieceH - 1) / kPieceH), n_water / kPixelsPerThread);
   if (g_num_see_through)
     AddSeeThroughSprites(pixels, pitch, w, h);
 
   // 3: cascate
   g_num_bases = 0;
-  bool fall_light = n_fall && FallLight(pixels, pitch, w, h);
   if (n_fall) {
     float fk = 1.0f / n_fall;
-    float fr = fall_sum[0] * fk * 0.72f, fg = fall_sum[1] * fk * 0.78f, fb = fall_sum[2] * fk * 0.92f;
-    for (int x = 0; x < w; x++) {
-      int top = -1;
-      for (int y = 0; y <= h; y++) {
-        bool in = y < h && (g_kind[y * w + x] == 2 || g_kind[y * w + x] == 6);
-        if (in && top < 0)
-          top = y;
-        if (in || top < 0)
-          continue;
-        // colonna di cascata da top a y-1
-        int bottom = y - 1;
-        float wx = (float)(x - ext + cam_x);
-        float speed = 2.2f + Rnd((int)wx >> 1, 77) * 1.2f;
-        // il piede vero: sotto la colonna c'e' acqua. Ai bordi diagonali la
-        // colonna finisce contro la roccia: niente schiuma ne' nebbia (prima
-        // la nebbia copriva la roccia accanto alla cima, dietro i cuori)
-        bool foot = bottom < h - 1 && (g_kind[(bottom + 1) * w + x] == 1 || g_kind[(bottom + 1) * w + x] == 7);
-        for (int yy = top; yy <= bottom; yy++) {
-          int i = yy * w + x;
-          if (g_kind[i] != 2)
-            continue;  // coperto da HUD o sprite
-          uint32 *p = (uint32 *)(pixels + yy * pitch) + x;
-          float wy = (float)(yy + cam_y);
-          float v = wy - t * speed;
-          float s1 = Noise(wx * (1 / 2.3f), v * (1 / 15.0f)), s2 = Noise(wx * (1 / 5.0f) + 13, v * (1 / 34.0f));
-          float st = HdFx_Smooth(0.45f, 0.85f, s1 * 0.6f + s2 * 0.4f);
-          // ai lati della colonna la cascata e' piu' scura (tonda)
-          int l = 0, rgt = 0;
-          while (l < 6 && x - l - 1 >= 0 && (g_kind[i - l - 1] == 2 || g_kind[i - l - 1] == 6)) l++;
-          while (rgt < 6 && x + rgt + 1 < w && (g_kind[i + rgt + 1] == 2 || g_kind[i + rgt + 1] == 6)) rgt++;
-          float side = 0.72f + 0.28f * HdFx_Smooth(0, 6, (float)(l < rgt ? l : rgt));
-          float r = fr * side, g = fg * side, b = fb * side;
-          float a = st * 0.75f;
-          // nel Mondo Oscuro le cascate sono nere e verdi: striature, bordo
-          // della cima e schiuma vanno verso il nero (come la schiuma della riva)
-          float wr = 228, wg = 240, wb = 255;
-          if (dark_shore)
-            wr = r * 0.12f + 6, wg = g * 0.12f + 2, wb = b * 0.12f;
-          r += (wr - r) * a, g += (wg - g) * a, b += (wb - b) * a;
-          // bordo chiaro nella cima vera (caselle 0x1ca-0x1cb), non sul bordo
-          // dello schermo o dell'area (Cascata dei Desideri); schiuma in fondo
-          float fby = (float)(bottom - yy);
-          int lip_top = outdoors ? LipTop(x, yy, cam_x, cam_y, ext) : -1;
-          if (lip_top >= 0) {
-            float lip = 1 - HdFx_Smooth(0, 6, wy - lip_top);
-            if (dark_shore)
-              r += (r * 0.12f + 6 - r) * lip * 0.7f, g += (g * 0.12f + 2 - g) * lip * 0.7f, b += (b * 0.12f - b) * lip * 0.7f;
-            else
-              r += (245 - r) * lip * 0.7f, g += (250 - g) * lip * 0.7f, b += (255 - b) * lip * 0.7f;
-          }
-          if (foot) {
-            float f = (1 - HdFx_Smooth(0, 7, fby)) * (0.55f + 0.45f * Noise(wx * 0.3f, wy * 0.3f - t * 0.1f));
-            if (dark_shore)
-              r += (r * 0.12f + 6 - r) * f, g += (g * 0.12f + 2 - g) * f, b += (b * 0.12f - b) * f;
-            else
-              r += (240 - r) * f, g += (246 - g) * f, b += (255 - b) * f;
-          }
-          float kk[3];
-          const float *k = fall_light ? &g_fall_k[i * 3] : kk;
-          if (!fall_light)
-            LightRatio(*p, g_pre[i], kk);
-          *p = LitColor(r, g, b, k);
-        }
-        // base della cascata: punto della nebbia, ogni 4 colonne
-        if (foot && ((int)wx & 3) == 0 && g_num_bases < kMaxBases) {
-          g_base_x[g_num_bases] = (int)wx, g_base_y[g_num_bases] = bottom + cam_y;
-          g_num_bases++;
-        }
-        top = -1;
-      }
-    }
+    FallJob fj = { pixels, pitch, w, h, cam_x, cam_y, ext, t, fall_sum[0] * fk * 0.72f, fall_sum[1] * fk * 0.78f,
+                   fall_sum[2] * fk * 0.92f, outdoors, dark_shore };
+    PaintFalls(&fj);
   }
 
   // 4: nebbia alla base delle cascate
@@ -2884,5 +3593,19 @@ void HdWater_RewindIO(SaveLoadFunc *func, void *ctx) {
 #define F(v) func(ctx, &v, sizeof(v));
   F(g_water_rng) F(g_last_frame) F(g_time) F(g_mist_place) F(s_rest_area)
   F(g_mist) F(g_num_mist) F(g_base_x) F(g_base_y) F(g_num_bases) F(g_small_mist)
+#undef F
+}
+
+// Rewind only (zelda_rtl.c Rewind_FrameIO): the attributes of the room being left
+void HdWater_RewindKeptIO(SaveLoadFunc *func, void *ctx) {
+#define F(v) func(ctx, &v, sizeof(v));
+  F(g_attr_prev) F(g_attr_prev_room)
+#undef F
+}
+
+// Rewind only (zelda_rtl.c Rewind_DrawIO): the current, the colours kept from the last draw
+void HdWater_RewindDrawIO(SaveLoadFunc *func, void *ctx) {
+#define F(v) func(ctx, &v, sizeof(v));
+  F(g_vflow_y) F(g_old_vspeed) F(g_first_color) F(g_last_band) F(g_have_band)
 #undef F
 }

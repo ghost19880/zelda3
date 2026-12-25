@@ -456,3 +456,8 @@ void Dungeon_LoadCustomTileAttr();
 void Link_CheckBunnyStatus();
 void CrystalCutscene_Initialize();
 void CrystalCutscene_SpawnMaiden();
+
+#include "snes/saveload.h"
+// Rewind only (zelda_rtl.c Rewind_FrameIO): the pushable blocks of the room, the light cone
+void Dungeon_RewindIO(SaveLoadFunc *func, void *ctx);
+

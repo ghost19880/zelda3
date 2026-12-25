@@ -1719,42 +1719,48 @@ static float MiniMapSpot(uint16 pos, int org) {
   return IntMin(IntMax(d, 0), 511) / 32.0f;
 }
 
+// What the mini map shows (HdInv_DrawMiniMap)
+static struct {
+  int floor, col, row;
+  float lx, ly;    // Link's spot on the floor
+  uint16 room;
+  uint8 quads;
+  bool valid, saw_black;
+  uint8 frame;     // game frame of the last draw
+  float opacity;
+} g_mini = { .opacity = 1.0f };
+
 void HdInv_DrawMiniMap(uint8 *pixels, int pitch, int width, int height, int scale, int bri,
                        int edge_r, int edge_b, int drop) {
   // Falling through a pit the game takes Link to the room below as he
   // falls, while the room above is still on the screen and goes dark: the
   // mini map stays on what it showed until the picture is black, then
   // shows the new room (as on the stairs, where the room changes in the dark)
-  static int s_floor, s_col, s_row;
-  static float s_lx, s_ly;
-  static uint16 s_room;
-  static uint8 s_quads;
-  static bool s_valid, s_saw_black;
   if (!HdInv_MiniMapOn() || bri <= 0)
     return;
   float light = MiniMapPictureLight();
   bool falling = main_module_index == 7 && submodule_index == 7;
   if (!falling)
-    s_saw_black = false;
+    g_mini.saw_black = false;
   else if (light < 0.03f)
-    s_saw_black = true;
+    g_mini.saw_black = true;
   // Going out of the dungeon (module 15, the circle closes) the game has
   // already flipped Link's quadrant to the far half of the room: the mini map
   // stays as it was
-  bool leaving = main_module_index == 15 && s_room == dungeon_room_index;
-  if (!(s_valid && (leaving || (falling && !s_saw_black)))) {
+  bool leaving = main_module_index == 15 && g_mini.room == dungeon_room_index;
+  if (!(g_mini.valid && (leaving || (falling && !g_mini.saw_black)))) {
     int c, r, f;
     if (!DungeonMap_LinkRoomAnyFloor(&f, &c, &r))
       return;
-    s_floor = f, s_col = c, s_row = r, s_room = dungeon_room_index, s_valid = true;
-    s_quads = Dungeon_LinkQuadrantFlags();
+    g_mini.floor = f, g_mini.col = c, g_mini.row = r, g_mini.room = dungeon_room_index, g_mini.valid = true;
+    g_mini.quads = Dungeon_LinkQuadrantFlags();
     // Link's spot on the 80x80 floor: a pixel of the map is 32 of the room
     // (512 pixels), taken at the middle of his body
-    s_lx = c * 16 + MiniMapSpot(link_x_coord + 8, (s_room & 15) * 512);
-    s_ly = r * 16 + MiniMapSpot(link_y_coord + 12, (s_room >> 4 & 31) * 512);
+    g_mini.lx = c * 16 + MiniMapSpot(link_x_coord + 8, (g_mini.room & 15) * 512);
+    g_mini.ly = r * 16 + MiniMapSpot(link_y_coord + 12, (g_mini.room >> 4 & 31) * 512);
   }
-  int floor = s_floor;
-  float lx = s_lx, ly = s_ly;
+  int floor = g_mini.floor;
+  float lx = g_mini.lx, ly = g_mini.ly;
   MapChrLoad();
   int W = width / scale, H = height / scale;
   float bx = (float)(W - edge_r - 1 - kMiniW), by = (float)(H - edge_b - 1 - kMiniH + drop);
@@ -1805,9 +1811,9 @@ void HdInv_DrawMiniMap(uint8 *pixels, int pitch, int width, int height, int scal
   // the part of the room Link is in shows from the first frame: falling
   // through a pit the game marks it visited only at the end of the fade in
   // (Module07_07_0F_FallingFadeIn), here it is only drawn as visited
-  uint16 *info = &save_dung_info[s_room];
+  uint16 *info = &save_dung_info[g_mini.room];
   uint16 info_org = *info;
-  *info |= s_quads;
+  *info |= g_mini.quads;
   DrawFloorMapZ(floor, ox, oy, kMiniZoom, false);
   *info = info_org;
   // Link: a dot of 2x2 with a dark edge, white and yellow in turn
@@ -1820,9 +1826,7 @@ void HdInv_DrawMiniMap(uint8 *pixels, int pitch, int width, int height, int scal
   // 4 or kPpuLayerObjAsBg in bits 24-27, ppu.c) is under it, the whole mini
   // map goes to 30% behind it and the sprites stay whole in front, fading
   // in a few game frames
-  static uint8 last_frame;
-  static float opacity = 1.0f;
-  int steps = HdFx_GameSteps(&last_frame);
+  int steps = HdFx_GameSteps(&g_mini.frame);
   if (!keep)
     return;
   // Under the START menu the game is out of focus: the map is whole over it. The
@@ -1835,10 +1839,10 @@ void HdInv_DrawMiniMap(uint8 *pixels, int pitch, int width, int height, int scal
   }
   float target = covered ? 0.3f : 1.0f;
   for (int i = 0; i < steps; i++)
-    opacity = opacity > target ? fmaxf(opacity - 0.14f, target) : fminf(opacity + 0.14f, target);
-  if (!covered && opacity >= 1.0f && dim >= 1.0f && !box)
+    g_mini.opacity = g_mini.opacity > target ? fmaxf(g_mini.opacity - 0.14f, target) : fminf(g_mini.opacity + 0.14f, target);
+  if (!covered && g_mini.opacity >= 1.0f && dim >= 1.0f && !box)
     return;
-  int k = (int)(opacity * 256), kd = (int)(dim * 256);
+  int k = (int)(g_mini.opacity * 256), kd = (int)(dim * 256);
   for (int y = 0; y < uh; y++) {
     uint32 *row = (uint32 *)(pixels + (uy + y) * pitch) + ux;
     const uint32 *src = under + y * uw;
@@ -1999,7 +2003,9 @@ static void DrawMenu(uint8 *pixels, int pitch, int width, int height, int scale,
     uint8 *base = HdView_Base(&p);
     DarkenGame(base, p, width, height, keep);
     uint8 *scene = HdView_Scene(&p);
-    DarkenGame(scene, p, width, height, keep);
+    int scene_w, scene_h;
+    HdView_SceneSize(&scene_w, &scene_h);
+    DarkenGame(scene, p, scene_w, scene_h, keep);
     HdView_UiFade(e);
   }
   g_d = (Dst){ pixels, pitch, width, height, scale, 0, 0, width, height, e };
@@ -2406,4 +2412,19 @@ void HdInv_AfterRender(Ppu *ppu) {
   ppu->screenEnabled[0] = g_saved_tm[0];
   ppu->screenEnabled[1] = g_saved_tm[1];
   g_tm_saved = false;
+}
+
+// Rewind only (zelda_rtl.c Rewind_FrameIO): page and cursors of the menu
+void HdInv_RewindIO(SaveLoadFunc *func, void *ctx) {
+#define F(v) func(ctx, &v, sizeof(v));
+  F(g_page) F(g_prev_page) F(g_open_page) F(g_map_floor) F(g_slide_dir)
+  F(g_qcur) F(g_qfrom) F(g_arrow) F(g_icur) F(g_pop_dir)
+#undef F
+}
+
+// Rewind only (zelda_rtl.c Rewind_DrawIO): the page sliding, the mini map
+void HdInv_RewindDrawIO(SaveLoadFunc *func, void *ctx) {
+#define F(v) func(ctx, &v, sizeof(v));
+  F(g_slide) F(g_pop) F(g_was_open) F(g_last_frame) F(g_cursor_frames) F(g_mini)
+#undef F
 }

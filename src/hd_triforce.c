@@ -67,7 +67,7 @@ static struct {
   int w, h;
   uint8 *pass1, *solid, *flags;
   size_t pass1_size, solid_size, flags_size;
-  // what HdMenu_Draw drew over the frame (HdTri_AfterMenu)
+  // what HdMenu_DrawUnder and HdMenu_Draw drew over the frame (HdTri_AfterMenu)
   bool menu_on;
   int mx0, my0, mx1, my1;
   uint32 *before;
@@ -106,6 +106,7 @@ static struct {
   uint8 pa, pb;     // the game's angles the frame before
   int n;            // frames since the straightening
   int upright;      // frames the game has kept the pieces upright
+  int frame;        // frame_ctr_dbg of the last draw
   float a0, b0, ta, tb;
 } g_ease;
 
@@ -121,13 +122,17 @@ static bool MayAlign(void) {
 // easing has gone (1: not easing)
 static float EaseAngles(const PolyDrawn *d, float *a, float *b) {
   *a = d->a, *b = d->b;
+  // game frames since the last draw (turbo: several; above 60 Hz also none)
+  int steps = frame_ctr_dbg - g_ease.frame;
+  steps = steps < 0 ? 1 : IntMin(steps, kEaseFrames);
+  g_ease.frame = frame_ctr_dbg;
   if (d->model != 1) {
     g_ease.prev_valid = g_ease.on = false, g_ease.upright = 0;
     return 1;
   }
   // shown already upright (a saved state loaded): nothing to wait for
   if (d->a == 0 && (d->b & 127) == 0)
-    g_ease.upright = g_ease.prev_valid ? g_ease.upright + (g_ease.upright < kUprightFrames) : kUprightFrames;
+    g_ease.upright = g_ease.prev_valid ? IntMin(g_ease.upright + steps, kUprightFrames) : kUprightFrames;
   else
     g_ease.upright = 0;
   if (d->a != 0 || d->b != 0) {
@@ -145,7 +150,8 @@ static float EaseAngles(const PolyDrawn *d, float *a, float *b) {
   if (!g_ease.on)
     return 1;
   // slowing down evenly: it starts at about the speed the game turned them
-  float t = (float)++g_ease.n / kEaseFrames;
+  g_ease.n += steps;
+  float t = (float)g_ease.n / kEaseFrames;
   if (t >= 1)
     t = 1, g_ease.on = false;
   float e = 1 - (1 - t) * (1 - t);
@@ -456,6 +462,10 @@ static void MenuSnapshot(const uint8 *pixels, int pitch) {
     memcpy(g_tri.before + y * w, pixels + (g_tri.my0 + y) * pitch + g_tri.mx0 * 4, w * 4);
 }
 
+bool HdTri_Shown(void) {
+  return g_tri.on && g_tri.n > 0;
+}
+
 void HdTri_BeforeMenu(const uint8 *pixels, int pitch) {
   g_tri.menu_on = false, g_tri.staged = false, g_tri.dimmed = false;
   g_tri.keep = 1.0f, g_tri.blur = 0.0f;
@@ -511,13 +521,13 @@ void HdTri_MenuDimEnd(const uint8 *pixels, int pitch, float keep, float blur) {
   g_tri.dimmed = true;
 }
 
-void HdTri_MenuCover(int x, int y, int n) {
-  if (!g_tri.dimmed || x >= g_tri.mx1 || y >= g_tri.my1 || x + n <= g_tri.mx0 || y + n <= g_tri.my0)
+void HdTri_MenuCover(int x, int y, int w, int h) {
+  if (!g_tri.dimmed || x >= g_tri.mx1 || y >= g_tri.my1 || x + w <= g_tri.mx0 || y + h <= g_tri.my0)
     return;
-  int w = g_tri.mx1 - g_tri.mx0;
-  for (int yy = IntMax(y, g_tri.my0); yy < IntMin(y + n, g_tri.my1); yy++)
-    for (int xx = IntMax(x, g_tri.mx0); xx < IntMin(x + n, g_tri.mx1); xx++)
-      g_tri.menu[(yy - g_tri.my0) * w + xx - g_tri.mx0] = 3;
+  int mw = g_tri.mx1 - g_tri.mx0;
+  for (int yy = IntMax(y, g_tri.my0); yy < IntMin(y + h, g_tri.my1); yy++)
+    for (int xx = IntMax(x, g_tri.mx0); xx < IntMin(x + w, g_tri.mx1); xx++)
+      g_tri.menu[(yy - g_tri.my0) * mw + xx - g_tri.mx0] = 3;
 }
 
 void HdTri_AfterMenu(const uint8 *pixels, int pitch) {
@@ -790,4 +800,11 @@ const uint32 *HdTri_Overlay(int fw, int fh, int scale, int *rx, int *ry, int *rw
   }
   *rx = x0, *ry = y0, *rw = x1 - x0, *rh = y1 - y0;
   return g_tri.out;
+}
+
+// Rewind only (zelda_rtl.c Rewind_DrawIO): the Triforce slowing down
+void HdTri_RewindIO(SaveLoadFunc *func, void *ctx) {
+#define F(v) func(ctx, &v, sizeof(v));
+  F(g_ease)
+#undef F
 }

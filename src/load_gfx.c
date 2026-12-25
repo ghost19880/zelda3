@@ -2442,7 +2442,7 @@ void GbaFlash_RainStep(void) {
 uint8 GbaFlash_RainBlend(void) {
   if (!(enhanced_features0 & kFeatures0_DimFlashesGba) || main_module_index != 9 || !Overworld_RainActive())
     return 0;
-  return g_config.fx_rain ? 10 : g_gba_rain_blend;
+  return HdFx_RainOn() ? 10 : g_gba_rain_blend;
 }
 
 // Night at the start (Link's house before the uncle leaves): the SNES takes
@@ -2530,3 +2530,9 @@ void HandleScreenFlash() {  // 9de9b6
   flag_update_cgram_in_nmi++;
 }
 
+// Rewind only (zelda_rtl.c Rewind_FrameIO): the flash of the GBA rain
+void GbaFlash_RewindIO(SaveLoadFunc *func, void *ctx) {
+#define F(v) func(ctx, &v, sizeof(v));
+  F(g_gba_rain_blend)
+#undef F
+}

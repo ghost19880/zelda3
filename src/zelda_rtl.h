@@ -61,6 +61,7 @@ bool ZeldaIsPlayingMusicTrack(uint8 track);
 uint8 ZeldaGetEntranceMusicTrack(int track);
 void ZeldaSetLanguage(const char *language);
 bool ZeldaHasLanguage(const char *language);
+uint8 ZeldaFontCodeOfUs(uint8 c);
 void PatchCommand(char cmd);
 void Rewind_Record(void);
 bool Rewind_Step(void);

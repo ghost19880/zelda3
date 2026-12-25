@@ -3298,9 +3298,9 @@ void Ancilla18_EtherSpell(int k) {  // 88aaa0
     // each channel, whatever the flash style). The invisible floor of the Palace of
     // the Four Swords is drawn with them and shows only while Ether casts; the
     // end of the spell restores them (Palette_Restore_BG_And_HUD). The GBA
-    // lights them from step 3 on, once the orbs spread out: before that the
-    // SNES whitening leaves them as they are
-    if (flag) {
+    // lights them from step 3 on, once the orbs spread out. Outside the palace
+    // the first flashes stay as on the SNES, whose whitening lights them too
+    if (flag && (ancilla_step[k] > 2 || FsPalace_On())) {
       int rgb = 14 | 14 << 5 | 14 << 10;
       for (int i = 0x7b; i <= 0x7c; i++) {
         uint16 c = aux_palette_buffer[i];
@@ -8573,3 +8573,9 @@ void Sprite_CreateDeflectedArrow(int k) {  // 9d8040
   }
 }
 
+// Rewind only (zelda_rtl.c Rewind_FrameIO): the boomerang waiting in mid-air
+void Ancilla_RewindIO(SaveLoadFunc *func, void *ctx) {
+#define F(v) func(ctx, &v, sizeof(v));
+  F(g_boom_held) F(g_boom_hover)
+#undef F
+}

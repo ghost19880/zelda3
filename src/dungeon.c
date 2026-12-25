@@ -5324,7 +5324,6 @@ handle_62:
       if (dungeon_room_index == 0x65)
         dung_savegame_state_bits |= 0x1000;
       Point16U pt;
-      printf("Wtf is R6\n");
       ThievesAttic_DrawLightenedHole(0, 0, &pt);
       sound_effect_2 = 0x1b;
       return;
@@ -9251,3 +9250,9 @@ void CrystalCutscene_SpawnMaiden() {  // 9ecd48
   dung_hdr_collision_2_mirror = 1;
 }
 
+// Rewind only (zelda_rtl.c Rewind_FrameIO): the pushable blocks of the room, the light cone
+void Dungeon_RewindIO(SaveLoadFunc *func, void *ctx) {
+#define F(v) func(ctx, &v, sizeof(v));
+  F(g_first_pushable_block) F(g_lamp_cone_idx)
+#undef F
+}

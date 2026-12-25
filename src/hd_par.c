@@ -54,30 +54,34 @@ static void Init(void) {
   }
 }
 
-static void Run(HdParFunc *fn, void *ctx, int n, int per_part) {
+// n_min: with fewer items it all runs here; helpers: the most threads to wake up
+static void Run(HdParFunc *fn, void *ctx, int n, int n_min, int helpers) {
   if (g_workers < 0)
     Init();
-  int parts = g_workers + 1;
-  if (g_workers == 0 || n < 2 * parts) {
+  if (helpers > g_workers)
+    helpers = g_workers;
+  if (helpers <= 0 || n < n_min) {
     fn(ctx, 0, 0, n);
     return;
   }
   g_fn = fn, g_ctx = ctx, g_n = n;
-  g_pieces = parts * per_part;
+  g_pieces = (helpers + 1) * kPiecesPerPart;
   if (g_pieces > n)
     g_pieces = n;
   SDL_AtomicSet(&g_next, 0);
-  for (int i = 0; i < g_workers; i++)
+  for (int i = 0; i < helpers; i++)
     SDL_SemPost(g_go[i]);
   RunPieces(0);
-  for (int i = 0; i < g_workers; i++)
+  for (int i = 0; i < helpers; i++)
     SDL_SemWait(g_done);
 }
 
 void HdPar_For(HdParFunc *fn, void *ctx, int n) {
-  Run(fn, ctx, n, kPiecesPerPart);
+  if (g_workers < 0)
+    Init();
+  Run(fn, ctx, n, 2 * (g_workers + 1), g_workers);
 }
 
-void HdPar_ForParts(HdParFunc *fn, void *ctx, int n) {
-  Run(fn, ctx, n, 1);
+void HdPar_ForMax(HdParFunc *fn, void *ctx, int n, int helpers) {
+  Run(fn, ctx, n, 2, helpers);
 }

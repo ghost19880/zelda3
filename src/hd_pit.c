@@ -902,13 +902,21 @@ static void GbaMireFloor(uint8 *pixels, int pitch, int width, int height) {
   // strato a meta' velocita' della telecamera
   int half_x = (BG2HOFS_copy + ppu->bgBiasX) >> 1, half_y = (BG2VOFS_copy + ppu->bgBiasY) >> 1;
   // posizioni degli ultimi fotogrammi (all'inizio o dopo un salto: tutte uguali)
-  if (g_mire_frame < 0 || abs(half_x - g_mire_hx[0]) > 16 || abs(half_y - g_mire_hy[0]) > 16) {
+  // (turbo: several game frames for each draw, the places between are in line)
+  int steps = g_mire_frame < 0 ? 0 : (uint8)(frame_counter - g_mire_frame);
+  steps = steps > 128 ? 1 : steps;
+  int jump = 16 * IntMax(steps, 1);
+  if (g_mire_frame < 0 || abs(half_x - g_mire_hx[0]) > jump || abs(half_y - g_mire_hy[0]) > jump) {
     for (int i = 0; i < kMireTrail; i++)
       g_mire_hx[i] = half_x, g_mire_hy[i] = half_y;
-  } else if (g_mire_frame != frame_counter) {
-    memmove(g_mire_hx + 1, g_mire_hx, (kMireTrail - 1) * sizeof(int));
-    memmove(g_mire_hy + 1, g_mire_hy, (kMireTrail - 1) * sizeof(int));
-    g_mire_hx[0] = half_x, g_mire_hy[0] = half_y;
+  } else if (steps) {
+    int old_x = g_mire_hx[0], old_y = g_mire_hy[0];
+    for (int i = kMireTrail - 1; i >= 0; i--) {
+      if (i >= steps)
+        g_mire_hx[i] = g_mire_hx[i - steps], g_mire_hy[i] = g_mire_hy[i - steps];
+      else
+        g_mire_hx[i] = half_x + (old_x - half_x) * i / steps, g_mire_hy[i] = half_y + (old_y - half_y) * i / steps;
+    }
   }
   g_mire_frame = frame_counter;
   // colore per 0..kMireTrail volte "verde" nelle posizioni della scia

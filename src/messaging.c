@@ -409,10 +409,11 @@ void Module0E_Interface() {  // 80f800
   bool skip_run = false;
   if (player_is_indoors) {
     if (submodule_index == 3) {
-      // port fix: as on the SNES the room fades in (DungMap_RestoreOld,
-      // step 8) with Link and the sprites, paused, as in step 7; the port
-      // ran them only in step 7 and they showed up at the end of the fade
-      skip_run = (overworld_map_state != 0 && overworld_map_state < 7);
+      // The SNES runs Link and the sprites, paused, only in step 7: in the
+      // fade of the room (DungMap_RestoreOld, step 8) they are missing and
+      // show up at its end. With the bug fixes they fade in with the room
+      skip_run = overworld_map_state != 0 && overworld_map_state != 7 &&
+                 !(overworld_map_state > 7 && (enhanced_features0 & kFeatures0_MiscBugFixes));
     } else {
       Dungeon_PushBlock_Handler();
     }

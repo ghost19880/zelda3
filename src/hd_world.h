@@ -18,6 +18,10 @@ void HdWorld_UpdateCamera(int *cam_x, int *cam_y);
 // riporta dentro la posizione (x, y) della telecamera se mostrerebbe il vuoto
 // o l'altro livello
 void HdWorld_ClampView(int *cam_x, int *cam_y);
+// Zoom (hd_zoom.c): the part of the world a picture of w x h pixels around row
+// cy can show from Link's area, and the rows of the largest one
+void HdWorld_ZoomBorders(int cy, int w, int h, int *x0, int *y0, int *x1, int *y1);
+int HdWorld_ZoomMaxRows(float ratio, int max);
 // Dopo il disegno della PPU: il fondale fuori dall'area corrente (e durante
 // il passaggio fra aree, tutto il fondale) viene preso dalle immagini delle aree
 void HdWorld_Composite(uint8 *pixels, int pitch, int width, int height);
@@ -28,6 +32,8 @@ bool HdWorld_InsideArea(int head, int wx, int wy);
 // Area (head, with the world bit 0x40) shown at world point wx, wy; -1 when
 // the continuous world is off or outside the map
 int HdWorld_AreaHeadAt(int wx, int wy);
+// Is the 8x8 cell at that point empty (all background) in the image of its area?
+bool HdWorld_IsEmptyCell(int wx, int wy);
 // Disegna in pix (w x h, 0x00RRGGBB) il pezzo di mondo (world 0 chiaro, 0x40
 // oscuro) dal punto (x0, y0): viste dalle stanze sopra il mondo (hd_pit.c)
 bool HdWorld_DrawWorldRect(int world, int x0, int y0, int w, int h, uint32 *pix);
@@ -215,5 +221,8 @@ int HdWorld_OverlayColorAt(int sx, int sy);
 bool HdWorld_WeatherBegin(void);
 uint32 HdWorld_WeatherOnto(uint32 c, int sx, int sy);
 uint32 HdWorld_WeatherOff(uint32 c, int sx, int sy);
+
+// Rewind only (zelda_rtl.c Rewind_FrameIO): the running man gone, the isolated lake, the whirlpool
+void HdWorld_RewindFrameIO(SaveLoadFunc *func, void *ctx);
 
 #endif  // ZELDA3_HD_WORLD_H_

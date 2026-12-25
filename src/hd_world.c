@@ -41,6 +41,8 @@
 #include "hud_it.h"
 #include "player.h"
 #include "player_oam.h"
+#include "hd_par.h"
+#include "hd_zoom.h"
 
 uint8 Overworld_AreaHead(int square);
 extern int g_cam_dx, g_cam_dy;          // vista rispetto alla telecamera del gioco (zelda_rtl.c)
@@ -86,6 +88,17 @@ static bool InDeathOverWorld(void) {
   return saved_module_for_menu == 9 && HdFx_DeathShowsWorld();
 }
 
+// Outdoors with the world standing still and the enemies of Link's area still
+// drawn by the game: the circle at the doors, Link walking out of a door or
+// opening a big one (submodules 9-12), Save and quit. Those of the areas
+// around stay too, still (HdWorld_TickNeighbors). Not while Link dies or
+// falls into a hole: the game hides its own enemies at once
+static bool InStillWorld(void) {
+  int m = main_module_index;
+  return InSoftIris() || (m == 23 && InMenuOverWorld()) ||
+         (m == 9 && submodule_index >= 9 && submodule_index <= 12);
+}
+
 // Ritorno dalla mappa del mondo: il gioco ricarica le sovrapposizioni e
 // schiarisce lo schermo (sottomoduli 32-34) prima di ridare il controllo
 static bool InMapReturn(void) {
@@ -105,13 +118,17 @@ static bool InEndingOverWorld(void) {
          (m == 24 && overworld_map_state >= 5);
 }
 
+// Every scene with the world outdoors on the screen: play, menus over it, the
+// Ocarina arrival, the circle at the doors, Link's death and the endings
+static bool WorldSceneOn(void) {
+  return main_module_index == 9 || InMenuOverWorld() || InFluteArrival() || InSoftIris() ||
+         InDeathOverWorld() || InEndingOverWorld();
+}
+
 bool HdWorld_Active(void) {
   if (!FeatureOn() || overworld_screen_index >= 0x80)
     return false;
-  if (main_module_index != 9 && !InMenuOverWorld() && !InFluteArrival() && !InSoftIris() &&
-      !InDeathOverWorld() && !InEndingOverWorld())
-    return false;
-  return g_zenv.ppu->mode != 7;
+  return WorldSceneOn() && g_zenv.ppu->mode != 7;
 }
 
 // Luminosita' dello schermo (registro INIDISP, 0-15): il gioco la usa per le
@@ -325,8 +342,9 @@ static int g_warp_cap;
 
 // Solo con l'acqua realistica o con uno shader: sono loro che ridisegnano lo
 // schermo dopo la PPU. Senza, onda e bianco li fa la PPU come nell'originale.
+// (Zoomed out always: the PPU draws only a part of the picture)
 static bool InMirrorWarp(void) {
-  return (g_config.fx_water || Host_HasShader()) && main_module_index == 9 && (submodule_index == 0x23 || submodule_index == 0x2c) &&
+  return (g_config.fx_water || Host_HasShader() || HdZoom_Big()) && main_module_index == 9 && (submodule_index == 0x23 || submodule_index == 0x2c) &&
          subsubmodule_index >= 1 && !player_is_indoors && BYTE(overworld_screen_index) < 0x80;
 }
 
@@ -423,13 +441,31 @@ void HdWorld_WarpAfterRender(void) {
 }
 
 static bool WarpBuffers(int n, int width) {
-  if (n + width > g_warp_cap) {
+  n += width * kHdParMaxParts;  // (a row for each thread, WarpPostRows)
+  if (n > g_warp_cap) {
     free(g_warp_mask), free(g_warp_row);
     g_warp_mask = malloc(n);
-    g_warp_row = malloc((n + width) * 4);
-    g_warp_cap = g_warp_mask && g_warp_row ? n + width : 0;
+    g_warp_row = malloc(n * 4);
+    g_warp_cap = g_warp_mask && g_warp_row ? n : 0;
   }
   return g_warp_cap != 0;
+}
+
+typedef struct WarpJob {
+  uint8 *pixels;
+  int pitch, width, height;
+} WarpJob;
+
+static void WarpMaskRows(void *ctx, int part, int begin, int end) {
+  const WarpJob *j = (const WarpJob *)ctx;
+  for (int y = begin; y < end; y++) {
+    const uint32 *row = (const uint32 *)(j->pixels + y * j->pitch);
+    uint8 *m = g_warp_mask + y * j->width;
+    for (int x = 0; x < j->width; x++) {
+      uint32 l = row[x] >> 24;
+      m[x] = l == 2 ? 2 : (l == 4 || l == 6) ? 1 : 0;
+    }
+  }
 }
 
 // Prima delle aggiunte HD: quali pixel sono sprite e HUD (alcuni effetti poi
@@ -437,14 +473,8 @@ static bool WarpBuffers(int n, int width) {
 void HdWorld_WarpMask(uint8 *pixels, int pitch, int width, int height) {
   if (!g_warp_on || !WarpBuffers(width * height, width))
     return;
-  for (int y = 0; y < height; y++) {
-    const uint32 *row = (const uint32 *)(pixels + y * pitch);
-    uint8 *m = g_warp_mask + y * width;
-    for (int x = 0; x < width; x++) {
-      uint32 l = row[x] >> 24;
-      m[x] = l == 2 ? 2 : (l == 4 || l == 6) ? 1 : 0;
-    }
-  }
+  WarpJob j = { pixels, pitch, width, height };
+  HdPar_For(WarpMaskRows, &j, height);
 }
 
 static inline uint32 WarpWhiten(uint32 c, int add, int lo) {
@@ -455,17 +485,31 @@ static inline uint32 WarpWhiten(uint32 c, int add, int lo) {
   return (c & 0xff000000) | r << 16 | g << 8 | b;
 }
 
-void HdWorld_WarpPost(uint8 *pixels, int pitch, int width, int height) {
-  if (!g_warp_on || !g_warp_cap)
-    return;
+// Shift of row y of the picture: zoomed out the wave is as many times larger
+// as the picture, so on the screen it is the same
+static int WarpDx(int y, int height) {
+  if (!HdZoom_Big())
+    return y < 240 ? (int)g_warp_dxf[y] : 0;
+  int fx, fy, fw, fh;
+  HdZoom_Frame(&fx, &fy, &fw, &fh);
+  float at = (y + 0.5f) * fh / height - 0.5f;
+  int r = IntMax((int)at, 0), r2 = IntMin(r + 1, fh - 1);
+  float d = g_warp_dxf[r] + (g_warp_dxf[r2] - g_warp_dxf[r]) * (at > r ? at - r : 0);
+  return (int)floorf(d * height / fh + 0.5f);
+}
+
+static void WarpPostRows(void *ctx, int part, int begin, int end) {
+  const WarpJob *j = (const WarpJob *)ctx;
+  int width = j->width;
+  uint32 *copy = g_warp_row + part * width;
   int add = g_warp_white * 255 / 31, lo = g_warp_floor * 255 / 31;
   bool white = add || lo;
-  for (int y = 0; y < height; y++) {
-    uint32 *row = (uint32 *)(pixels + y * pitch);
+  for (int y = begin; y < end; y++) {
+    uint32 *row = (uint32 *)(j->pixels + y * j->pitch);
     const uint8 *m = g_warp_mask + y * width;
-    int dx = y < 240 ? (int)g_warp_dxf[y] : 0;
+    int dx = WarpDx(y, j->height);
     if (dx)
-      memcpy(g_warp_row, row, width * 4);
+      memcpy(copy, row, width * 4);
     for (int x = 0; x < width; x++) {
       if (m[x] == 2)
         continue;  // l'HUD non ondeggia e non diventa bianco
@@ -474,11 +518,18 @@ void HdWorld_WarpPost(uint8 *pixels, int pitch, int width, int height) {
         // il fondale si sposta; dietro gli sprite resta il suo pixel
         int sx = x + dx;
         if (sx >= 0 && sx < width && !m[sx])
-          c = g_warp_row[sx];
+          c = copy[sx];
       }
       row[x] = white ? WarpWhiten(c, add, lo) : c;
     }
   }
+}
+
+void HdWorld_WarpPost(uint8 *pixels, int pitch, int width, int height) {
+  if (!g_warp_on || !g_warp_cap)
+    return;
+  WarpJob j = { pixels, pitch, width, height };
+  HdPar_For(WarpPostRows, &j, height);
 }
 
 float HdWorld_WarpWhite(void) {
@@ -486,8 +537,10 @@ float HdWorld_WarpWhite(void) {
   return g_warp_on ? w / 31.0f : 0.0f;
 }
 
+// (zoomed out the rows of the shader are not these: its clouds do not wave)
 const float *HdWorld_WarpRowDx(void) {
-  return g_warp_dxf;
+  static const float kStill[240];
+  return HdZoom_Big() ? kStill : g_warp_dxf;
 }
 
 // ---------------------------------------------------------------------------
@@ -539,9 +592,8 @@ bool HdWorld_InsideArea(int head, int wx, int wy) {
 // Tutte le caselle cambiate (la lista del gioco ha posto solo per 256): erba
 // tagliata, buche della pala, cespugli, sassi...
 enum { kMaxExtra = 2048 };
-enum { kMaxTiles = 256, kMaxKilled = 256, kMaxAlive = 16 };
+enum { kMaxKilled = 256, kMaxAlive = 16 };
 enum { kMaxArrows = 64 };  // per area; oltre, la piu' vecchia sparisce
-enum { kPatchW = 64, kPatchH = 72 };
 
 // Tabelle del gioco con un valore per ogni nemico (indirizzo in g_ram, byte)
 typedef struct SpriteField { uint32 addr; uint8 size; } SpriteField;
@@ -562,7 +614,6 @@ enum { kRecSize = 64 };
 typedef struct EnemyRec {
   uint16 blk;
   int x, y, z;
-  bool hidden;  // non si vede (Zora sott'acqua): niente aspetto da fermo
   uint8 data[kRecSize];
 } EnemyRec;
 
@@ -577,8 +628,7 @@ typedef struct ArrowRec {
 typedef struct AreaState {
   bool used;
   uint32 version;  // cambia solo con le caselle (l'immagine va ridisegnata)
-  int n_tiles, n_killed, n_alive;
-  uint16 tile_pos[kMaxTiles], tile_val[kMaxTiles];
+  int n_killed, n_alive;
   // tutte le caselle cambiate, anche quelle che il gioco non mette nella sua
   // lista (erba alta tagliata, buche della pala) o che non ci stanno piu'
   int n_extra;
@@ -589,18 +639,11 @@ typedef struct AreaState {
   ArrowRec arrows[kMaxArrows];
 } AreaState;
 
-// Aspetto di un nemico, catturato dallo schermo
-typedef struct EnemyPatch {
-  bool valid;
-  uint16 blk;
-  int ox, oy;  // angolo rispetto alla posizione del nemico (y meno l'altezza da terra)
-  uint32 pix[kPatchW * kPatchH];
-} EnemyPatch;
-
 static AreaState g_states[128];
-static EnemyPatch g_patches[128][kMaxAlive];
 static uint32 g_state_epoch = 1;
 static bool g_any_state;
+// entries of the game's list of changed tiles already taken, and their area (TakeGameTiles)
+static int g_listed, g_listed_area = -1;
 
 // Nemici che seguono Link fuori dalla loro area (vedi "Nemici che seguono
 // Link"): area d'origine e posto nella sua tabella. Stanno nella RAM libera
@@ -683,6 +726,7 @@ static int g_sight_px, g_sight_py;
 static uint8 g_sight_hp, g_sight_state, g_sight_alert;
 
 static bool IsAreaEnemy(int k);
+static bool PersistOutdoors(void);
 static void DropCompanionsOf(int k, int area);
 static int SpriteWorldX(int k);
 static int SpriteWorldY(int k);
@@ -690,8 +734,7 @@ static int HeadAt(int wx, int wy);
 static bool Chasing(int k);
 
 static bool SightOn(int k) {
-  return FeatureOn() && BYTE(overworld_screen_index) < 0x80 && !player_is_indoors &&
-         main_module_index == 9 && IsAreaEnemy(k);
+  return PersistOutdoors() && main_module_index == 9 && IsAreaEnemy(k);
 }
 
 // The game marked table entry blk of the loaded area as already loaded
@@ -735,6 +778,13 @@ static int Dist2(int x0, int y0, int x1, int y1) {
 
 void HdWorld_SpriteSpawned(int k) {
   spr_disturbed[k] = 0;
+  // The game writes the area in the first step of the enemy
+  // (SpritePrep_LoadProperties). With the continuous world the change of area
+  // ends before that step, and Sprite_InitializeSlots found here the area of
+  // whoever had the slot before: it removed the new enemy (a talking tree),
+  // which then counted as defeated
+  if (PersistOutdoors())
+    sprite_room[k] = overworld_area_index;
 }
 
 // Nemici tolti da ResetEnemy: tornano a casa solo quando la telecamera non
@@ -788,6 +838,9 @@ void HdWorld_ScreenOrigin(int *x, int *y) {
 }
 
 bool HdWorld_BoxInView(int x, int y, int w, int h, int m) {
+  int px, py, pw, ph;
+  if (HdZoom_InScene() && HdZoom_PictureWorld(&px, &py, &pw, &ph))
+    return x + w + m > px && x - m < px + pw && y + h + m > py && y - m < py + ph;
   int ext = g_zenv.ppu->extraLeftRight;
   return x + w + m > g_view_wx - ext && x - m < g_view_wx + 256 + ext &&
          y + h + m > g_view_wy && y - m < g_view_wy + 240;
@@ -994,9 +1047,6 @@ static bool CarriedFrom(const uint8 *main_ram, int area, uint16 blk) {
   return false;
 }
 
-// Con Link a piu' di 3 schermate i nemici disturbati tornano come all'inizio
-// e quelli sconfitti ricompaiono (Sprite_OverworldLoadAllEnemies li ricarica
-// dalla tabella dell'area)
 // The running man of Kakariko (0x74): in the original he runs off the
 // screen and is gone, and he is back at his place at every change of
 // screen. Here, once he ran, he is gone as soon as he is out of sight
@@ -1072,6 +1122,9 @@ static void UpdateRunningMen(int lx, int ly) {
   }
 }
 
+// Con Link a piu' di 3 schermate i nemici disturbati tornano come all'inizio
+// e quelli sconfitti ricompaiono (Sprite_OverworldLoadAllEnemies li ricarica
+// dalla tabella dell'area)
 static void ResetFarEnemies(int lx, int ly, const uint8 *main_ram) {
   UpdateRunningMen(lx, ly);
   for (int k = 0; k < 16; k++)
@@ -1190,11 +1243,6 @@ static void KeepCarriedKilled(int a) {
   }
 }
 
-// Zora sott'acqua: invisibile, e intanto prova punti a caso (anche a terra)
-static bool IsSubmerged(int k) {
-  return sprite_type[k] == 0x55 && !sprite_E[k] && sprite_ai_state[k] == 0;
-}
-
 static bool PersistOn(void) {
   return FeatureOn() && BYTE(overworld_screen_index) < 0x80;
 }
@@ -1226,8 +1274,6 @@ static bool g_arrows_loaded;  // HdWorld_MemoryLoaded: HdWorld_AfterLoad keeps t
 
 static void ForgetEnemies(int i) {
   g_states[i].n_killed = g_states[i].n_alive = 0;
-  for (int j = 0; j < kMaxAlive; j++)
-    g_patches[i][j].valid = false;
 }
 
 static void LiveDropAll(void);
@@ -1244,6 +1290,7 @@ void HdWorld_ResetStates(void) {
   g_n_homing = 0;  // il mondo riparte: tutti i nemici tornano a casa
   g_n_runners_gone = 0;
   TrailClear();
+  g_listed_area = -1;
   if (!g_any_state)
     return;
   memset(g_states, 0, sizeof(g_states));
@@ -1501,7 +1548,6 @@ static void SnapshotEnemies(void) {
     EnemyRec *r = &st->alive[st->n_alive++];
     r->blk = sprite_N_word[k];
     r->x = SpriteWorldX(k), r->y = SpriteWorldY(k), r->z = sprite_z[k];
-    r->hidden = IsSubmerged(k);
     SaveFields(k, r->data);
   }
   // nemici sconfitti: gia' comparsi (il gioco lo segna) e non piu' attivi.
@@ -1529,27 +1575,38 @@ static void SnapshotEnemies(void) {
   g_any_state = true;
 }
 
+static bool RememberExtraIn(AreaState *st, uint16 pos, uint16 value);
+
+// The game's own list of changed tiles into the memory of the area: some do
+// not go through HdWorld_RememberExtraTile (the big doors), others were
+// changed while nothing was remembered (a loaded game, the option off). The
+// new ones at the end of the list or, when it is another list, those of a
+// tile not known yet, with its last value
+static void TakeGameTiles(AreaState *st, int a) {
+  int n = IntMin(num_memorized_tiles >> 1, 256);
+  if (a == g_listed_area && n >= g_listed) {
+    for (; g_listed < n; g_listed++)
+      RememberExtraIn(st, memorized_tile_addr[g_listed], memorized_tile_value[g_listed]);
+    return;
+  }
+  for (int i = n - 1; i >= 0; i--) {
+    int j = 0;
+    while (j < st->n_extra && st->extra_pos[j] != memorized_tile_addr[i])
+      j++;
+    if (j == st->n_extra)
+      RememberExtraIn(st, memorized_tile_addr[i], memorized_tile_value[i]);
+  }
+  g_listed = n, g_listed_area = a;
+}
+
 // Copia lo stato dell'area corrente (una volta per frame di gioco)
 static void SnapshotArea(void) {
   ForgetOnWorldChange();
   int a = BYTE(overworld_screen_index) & 0x7f;
   AreaState *st = &g_states[a];
-  bool changed = !st->used;
-  int n = num_memorized_tiles >> 1;
-  if (n > kMaxTiles) n = kMaxTiles;
-  if (n != st->n_tiles ||
-      memcmp(st->tile_pos, memorized_tile_addr, n * 2) || memcmp(st->tile_val, memorized_tile_value, n * 2)) {
-    st->n_tiles = n;
-    memcpy(st->tile_pos, memorized_tile_addr, n * 2);
-    memcpy(st->tile_val, memorized_tile_value, n * 2);
-    changed = true;
-  }
+  TakeGameTiles(st, a);
   SnapshotEnemies();
-  if (changed)
-    st->version++;
 }
-
-static bool RememberExtraIn(AreaState *st, uint16 pos, uint16 value);
 
 void HdWorld_RememberExtraTile(uint16 pos, uint16 value) {
   if (!PersistOutdoors())
@@ -1651,17 +1708,12 @@ bool HdWorld_KeepEnemyArrow(int k, const uint8 *chr, const uint8 *flags, const i
   return true;
 }
 
-static void ApplyTiles(int head, bool memorize) {
+static void ApplyTiles(int head) {
   AreaState *st = &g_states[head & 0x7f];
   if (!st->used)
     return;
   for (int i = 0; i < st->n_extra; i++)
     dung_bg2[st->extra_pos[i] >> 1] = st->extra_val[i];
-  for (int i = 0; i < st->n_tiles; i++) {
-    dung_bg2[st->tile_pos[i] >> 1] = st->tile_val[i];
-    if (memorize)
-      Overworld_Memorize_Map16_Change(st->tile_pos[i], st->tile_val[i]);
-  }
 }
 
 void HdWorld_EnterAreaTiles(bool memorize) {
@@ -1677,20 +1729,23 @@ void HdWorld_EnterAreaTiles(bool memorize) {
       KeepCarriedKilled(i);  // chi segue Link non torna a casa
       LiveDropArea(i);  // la sua copia dal vivo riparte dai nemici di partenza
     }
-  ApplyTiles(a, memorize);
+  ApplyTiles(a);
+  if (memorize)
+    HdWorld_RememberTiles();
 }
 
+// The changed tiles of the area go in the game's list too, without those it
+// never keeps (Overworld_Memorize_Map16_Change)
 void HdWorld_RememberTiles(void) {
   if (!PersistOn())
     return;
   AreaState *st = &g_states[BYTE(overworld_screen_index) & 0x7f];
   if (!st->used)
     return;
-  for (int i = 0; i < st->n_tiles; i++)
-    Overworld_Memorize_Map16_Change(st->tile_pos[i], st->tile_val[i]);
+  for (int i = 0; i < st->n_extra; i++)
+    Overworld_Memorize_Map16_Change(st->extra_pos[i], st->extra_val[i]);
 }
 
-// Highest free sprite slot (15 down to 0), -1 if all are taken
 // Free sprite slots: the enemies the world brings back always leave
 // kHdSpareSlots free for what is born while playing (see HdWorld_FreeSlot)
 int HdWorld_FreeSlotCount(void) {
@@ -1700,6 +1755,7 @@ int HdWorld_FreeSlotCount(void) {
   return n;
 }
 
+// Highest free sprite slot (15 down to 0), -1 if only the spare ones are left
 static int FreeSlotFromTop(void) {
   if (HdWorld_FreeSlotCount() <= kHdSpareSlots)
     return -1;
@@ -1742,16 +1798,12 @@ void HdWorld_RestoreKilled(void) {
     if (k < 0)
       break;  // niente posto: ricomparira' come nuovo
     LoadFields(k, r->data);
+    // It is of this area, whatever its record says: an enemy that had followed
+    // Link next door and gone back home still had the other area there, and the
+    // game removed it at the end of the change of area (Sprite_InitializeSlots)
+    sprite_room[k] = BYTE(overworld_area_index);
     overworld_sprite_was_loaded[r->blk >> 3] |= 0x80 >> (r->blk & 7);
   }
-}
-
-// Captured look of the enemy blk of area a, NULL if none
-static EnemyPatch *FindPatch(int a, uint16 blk) {
-  for (int j = 0; j < kMaxAlive; j++)
-    if (g_patches[a][j].valid && g_patches[a][j].blk == blk)
-      return &g_patches[a][j];
-  return NULL;
 }
 
 // Output layer of a sprite pixel: 4 or 6, or kPpuLayerObjAsBg for the
@@ -1763,97 +1815,11 @@ static inline bool IsSpriteLayer(uint32 l) {
   return l == 4 || l == 6 || l == kPpuLayerObjAsBg;
 }
 
-// Aspetto dei nemici sullo schermo (dal frame appena disegnato dalla PPU)
-static void CaptureEnemies(uint8 *pixels, int pitch, int width, int height) {
-  Ppu *ppu = g_zenv.ppu;
-  int a = BYTE(overworld_screen_index) & 0x7f;
-  int ext = (width - 256) / 2;
-  // +1 come per il fondale: la riga 0 dello schermo e' la riga 1 della PPU
-  int cam_x = BG2HOFS_copy2 + ppu->objBiasX - ext, cam_y = BG2VOFS_copy2 + ppu->objBiasY + 1;
-  // Link colpito salta: il suo disegno sale di link_z_coord
-  int lx = link_x_coord, ly = link_y_coord, lz = LinkOam_DrawnHeight();
-  for (int k = 0; k < 16; k++) {
-    if (!IsAreaEnemy(k) || IsSubmerged(k))
-      continue;
-    int wx = SpriteWorldX(k), wy = SpriteWorldY(k), z = sprite_z[k];
-    // riquadro largo: lance, elmi, scudi e la spada abbassata dei soldati
-    // (fino a 28 pixel sotto) non vanno tagliati
-    int ox = -24, oy = -36;
-    int sx = wx + ox - cam_x, sy = wy - z + oy - cam_y;
-    if (sx < 0 || sy < 0 || sx + kPatchW > width || sy + kPatchH > height)
-      continue;  // non tutto sullo schermo: si tiene l'aspetto precedente
-    uint16 blk = sprite_N_word[k];
-    EnemyPatch *pt = FindPatch(a, blk);
-    for (int j = 0; j < kMaxAlive && !pt; j++)
-      if (!g_patches[a][j].valid)
-        pt = &g_patches[a][j];
-    if (!pt)
-      continue;
-    pt->valid = true, pt->blk = blk, pt->ox = ox, pt->oy = oy;
-    for (int y = 0; y < kPatchH; y++) {
-      const uint32 *row = (const uint32 *)(pixels + (sy + y) * pitch) + sx;
-      for (int x = 0; x < kPatchW; x++) {
-        uint32 c = row[x], l = c >> 24;
-        int px = wx + ox + x, py = wy - z + oy + y;
-        bool mine = IsSpriteLayer(l);
-        // niente Link (con spada e scudo) ne' altri nemici che passano davanti
-        if (mine && px >= lx - 12 && px < lx + 28 && py >= ly - lz - 16 && py < ly + 24)
-          mine = false;
-        for (int j = 0; j < 16 && mine; j++)
-          if (j != k && sprite_state[j]) {
-            int jx = SpriteWorldX(j), jy = SpriteWorldY(j) - sprite_z[j];
-            if (px >= jx && px < jx + 16 && py >= jy && py < jy + 16 &&
-                !(px >= wx && px < wx + 16 && py >= wy - z && py < wy - z + 16))
-              mine = false;
-          }
-        pt->pix[y * kPatchW + x] = mine ? c : 0;
-      }
-    }
-  }
-}
-
-static bool LiveShown(int a);
-
-// Nemici delle aree vicine, fermi come l'ultima volta che si sono visti
-// (quelle che non si muovono dal vivo)
-static bool BgHighAt(int sx, int sy);
-
-static void DrawFrozenEnemies(uint8 *pixels, int pitch, int width, int height, int cam_x, int cam_y) {
-  int cur = ShownArea();
-  for (int a = 0; a < 128; a++) {
-    AreaState *st = &g_states[a];
-    // l'area di Link si salta: i suoi nemici li disegna il gioco
-    if (!st->used || a == cur || ((a ^ cur) & 0x40) || !st->n_alive || LiveShown(a))
-      continue;
-    for (int i = 0; i < st->n_alive; i++) {
-      EnemyRec *r = &st->alive[i];
-      if (r->hidden)
-        continue;
-      EnemyPatch *pt = FindPatch(a, r->blk);
-      if (!pt)
-        continue;
-      int x0 = r->x + pt->ox - cam_x, y0 = r->y - r->z + pt->oy - cam_y;
-      if (x0 + kPatchW <= 0 || y0 + kPatchH <= 0 || x0 >= width || y0 >= height)
-        continue;
-      for (int y = 0; y < kPatchH; y++) {
-        int sy = y0 + y;
-        if ((unsigned)sy >= (unsigned)height)
-          continue;
-        uint32 *row = (uint32 *)(pixels + sy * pitch);
-        for (int x = 0; x < kPatchW; x++) {
-          int sx = x0 + x;
-          uint32 c = pt->pix[y * kPatchW + x];
-          if (!c || (unsigned)sx >= (unsigned)width)
-            continue;
-          if (HdFx_IsHudOrSprite(row[sx]))
-            continue;  // HUD e sprite veri restano davanti
-          if (HdWorld_InsideCurrentArea(cam_x + sx, cam_y + sy) || BgHighAt(sx, sy))
-            continue;
-          row[sx] = DimSprite(c);
-        }
-      }
-    }
-  }
+// HUD or sprite pixel of the frame: it stays over what is drawn in the place
+// of the PPU. Before, the scenery only spared layers 4 and 6, and in the
+// mosaic of the woods the enemies painted as the scenery vanished at once
+static inline bool OverScenery(uint32 c) {
+  return c >> 24 == 2 || IsSpriteLayer(c >> 24);
 }
 
 // ---------------------------------------------------------------------------
@@ -2165,7 +2131,7 @@ void HdWorld_UpdateCamera(int *cam_x, int *cam_y) {
 // ---------------------------------------------------------------------------
 // Immagini delle aree
 
-enum { kMaxImages = 16 };
+enum { kMaxImages = 32 };
 
 // Il gioco ferma la telecamera in modo che delle aree si vedano al massimo le
 // prime 510 righe su 512 (o 1022 su 1024): le ultime 2 non si vedono mai e
@@ -2261,6 +2227,45 @@ void HdWorld_ClampView(int *cam_x, int *cam_y) {
   if (g_ease_y) *cam_y = y;
 }
 
+// The same borders for the zoom: its picture reaches further than the areas
+// next to Link's, so they are looked for along the whole row and column of it
+void HdWorld_ZoomBorders(int cy, int w, int h, int *x0, int *y0, int *x1, int *y1) {
+  int a = overworld_screen_index & 0x3f, x, y, s;
+  AreaRect(a, &x, &y, &s);
+  bool mountain = IsMountainCell(a);
+  *x0 = 0, *y0 = 1, *x1 = 4096, *y1 = kWorldBottom;
+  for (int c = x; c < x + s; c += 512) {
+    for (int r = y - 512; r >= 0; r -= 512)
+      if (IsMountainCell((r >> 9) * 8 + (c >> 9)) != mountain) {
+        *y0 = IntMax(*y0, r + 512);
+        break;
+      }
+    for (int r = y + s; r < 4096; r += 512)
+      if (IsMountainCell((r >> 9) * 8 + (c >> 9)) != mountain) {
+        *y1 = IntMin(*y1, r - kHiddenRows);
+        break;
+      }
+  }
+  int vy0 = IntMax(IntMin(cy - h / 2, *y1 - h), *y0), vy1 = IntMin(vy0 + h, *y1);
+  for (int c = x - 512; c >= 0; c -= 512)
+    if (OtherLevelAt(c, y, s, vy0, vy1, mountain)) {
+      *x0 = c + 512;
+      break;
+    }
+  for (int c = x + s; c < 4096; c += 512)
+    if (OtherLevelAt(c, y, s, vy0, vy1, mountain)) {
+      *x1 = c;
+      break;
+    }
+}
+
+int HdWorld_ZoomMaxRows(float ratio, int max) {
+  int x0, y0, x1, y1;
+  HdWorld_ZoomBorders(link_y_coord, (int)(max * ratio), max, &x0, &y0, &x1, &y1);
+  int rows = IntMin(max, (y1 - y0) & ~1);
+  return IntMin(rows, (int)((x1 - x0) / ratio) & ~1);
+}
+
 static void ClampViewArea(int *cam_x, int *cam_y) {
   Ppu *ppu = g_zenv.ppu;
   int gx = BG2HOFS_copy2, gy = BG2VOFS_copy2;
@@ -2310,6 +2315,12 @@ typedef struct AreaImage {
   uint32 last_use;
   AnimCell *anim;
   int n_anim, cap_anim;
+  // Dark World Death Mountain only (Overworld_HasAnimatedPalette): palette entry of every
+  // pixel and the colours the image was drawn with
+  uint8 *idx;
+  uint16 pal[128];
+  uint16 tiles[64 * 64];  // map16 tiles it was drawn with (as dung_bg2)
+  bool empty[128 * 128];  // 8x8 cells that are all background (HdFx_MarkBackdrop)
 } AreaImage;
 
 // Caselle animate dell'esterno: la memoria video da 0x3C00 a 0x3FFF, che il
@@ -2329,7 +2340,9 @@ static uint32 AreaKey(int head) {
   int a = head & 0x7f;
   bool fixed = ((a == 0x5d || a == 0x14) && (enhanced_features0 & kFeatures0_GbaMinorFixes)) ||
                (a == 0x18 && (enhanced_features0 & kFeatures0_MiscBugFixes)) ||
-               ((a == 0x16 || a == 0x1e) && Overworld_LakeClearingOn());  // doors of hd_cave.c
+               ((a & 0x3f) == 0x1a && FeatureOn()) ||  // Overworld_RiverShore
+               ((a == 0x16 || a == 0x1e || (a & 0x3f) == 0x1b || (a & 0x3f) == 0x22) &&
+                Overworld_LakeClearingOn());  // Overworld_LakeClearing, doors of hd_cave.c
   return 1u << 31 | (uint32)fixed << 24 | (uint32)sram_progress_indicator << 16 |
          (uint32)save_ow_event_info[head & 0x7f] << 8 | (head & 0x7f);
 }
@@ -2342,7 +2355,10 @@ static inline uint32 Bgr15ToPixel(uint16 c, uint32 layer) {
 // gioco con l'area corrente (hd_fx.c), l'acqua si marca come layer 7 (niente
 // pennellate) e, sulla Montagna della Morte e alla Piramide, lo sfondo come
 // layer 3 (fondale che lo shader non tocca).
-static void DrawLoadedArea(AreaImage *img) {
+// changed_only: the image already shows this area, only the tiles that are no
+// longer the same are drawn (before, each blade of grass cut drew the whole
+// area again: up to 9 ms)
+static void DrawLoadedArea(AreaImage *img, bool changed_only) {
   Ppu *ppu = g_zenv.ppu;
   const uint16 *map8 = GetMap16toMap8Table();
   const uint8 *attr8 = GetMap8toTileAttr();
@@ -2352,11 +2368,30 @@ static void DrawLoadedArea(AreaImage *img) {
   // sulla montagna le nuvole non hanno pennellate, come l'acqua (hd_fx.c,
   // HdFx_IsCloudColor)
   bool mountain = sc == 0x03 || sc == 0x05 || sc == 0x07;
-  bool backdrop_scene = mountain || a == 0x5b;
+  bool backdrop_scene = HdFx_IsBackdropArea(a);
   uint32 backdrop = Bgr15ToPixel(HdFx_RealBg(main_palette_buffer, 0), backdrop_scene ? 3 : 5);
+  // the colours the area does not load are those of the area Link came from:
+  // with others, all of it is drawn again
+  for (int i = 0; i < 128; i++) {
+    uint16 c = HdFx_RealBg(main_palette_buffer, i);
+    changed_only &= img->pal[i] == c;
+    img->pal[i] = c;
+  }
+  int n = 0;  // the animated cells of the tiles drawn here go
+  if (changed_only) {
+    for (int i = 0; i < img->n_anim; i++) {
+      int p = (img->anim[i].y >> 4) * 64 + (img->anim[i].x >> 4);
+      if (img->tiles[p] == dung_bg2[p])
+        img->anim[n++] = img->anim[i];
+    }
+  }
+  img->n_anim = n;
   for (int r = 0; r < n16; r++) {
     for (int c = 0; c < n16; c++) {
       uint16 m16 = dung_bg2[r * 64 + c];
+      if (changed_only && img->tiles[r * 64 + c] == m16)
+        continue;
+      img->tiles[r * 64 + c] = m16;
       for (int q = 0; q < 4; q++) {
         uint16 e = map8[m16 * 4 + q];
         int tile = e & 0x3ff, pal = e >> 10 & 7;
@@ -2392,20 +2427,25 @@ static void DrawLoadedArea(AreaImage *img) {
             memcpy(ac->color, color, sizeof(ac->color));
           }
         }
+        bool empty = true;
         for (int row = 0; row < 8; row++) {
           int rr = vf ? 7 - row : row;
           uint16 p01 = t[rr], p23 = t[rr + 8];
+          empty &= !(p01 | p23);
           uint32 *dst = img->pix + (oy + row) * img->size + ox;
           for (int col = 0; col < 8; col++) {
             int bit = hf ? col : 7 - col;
             int v = HdFx_Pixel4bpp(p01, p23, bit);
             dst[col] = v ? color[v] | (e & 0x2000 ? 0x80000000u : 0) : color[0];
+            if (img->idx)
+              img->idx[(oy + row) * img->size + ox + col] = v ? pal * 16 + v : 0;
             if (!v && ut) {
               int ur = ue & 0x8000 ? 7 - row : row;
               dst[col] = color[HdFx_Pixel4bpp(ut[ur], ut[ur + 8], ue & 0x4000 ? col : 7 - col)];
             }
           }
         }
+        img->empty[(oy >> 3) * 128 + (ox >> 3)] = empty;
       }
     }
   }
@@ -2430,8 +2470,6 @@ static AreaMap g_maps[128];
 static uint8 g_map_saved_ram[0x20000];
 static uint16 g_map_saved_vram[0x8000];
 static bool g_map_building;
-
-static int HeadAt(int wx, int wy);
 
 // Caselle dell'area caricata in questo momento (dopo le modifiche ricordate)
 static void StoreMap(int head) {
@@ -2462,7 +2500,7 @@ static AreaMap *GetMap(int head) {
   Overworld_LoadGFXAndScreenSize();
   Overworld_DecompressAndDrawAllQuadrants();
   Overworld_HandleOverlaysAndBombDoors();
-  ApplyTiles(head, false);
+  ApplyTiles(head);
   StoreMap(head);
   memcpy(g_ram, g_map_saved_ram, sizeof(g_map_saved_ram));
   memcpy(ppu->vram, g_map_saved_vram, sizeof(g_map_saved_vram));
@@ -2481,7 +2519,6 @@ static AreaMap *GetMap(int head) {
 enum { kDugHole = 0xdc9, kMaxRefill = 256 };
 static uint16 g_refill_pos[kMaxRefill];
 static int g_n_refill;
-extern bool g_hd_neighbor_tick;
 
 void HdWorld_ResetDugHoles(void) {
   if (!PersistOutdoors())
@@ -2570,8 +2607,7 @@ bool HdWorld_TileWrapsIntoSight(uint16 pos) {
 static bool WorldMapOn(void) {
   if (!FeatureOn() || player_is_indoors || overworld_screen_index >= 0x80)
     return false;
-  return main_module_index == 9 || InMenuOverWorld() || InFluteArrival() || InSoftIris() ||
-         InDeathOverWorld() || InEndingOverWorld();
+  return WorldSceneOn();
 }
 
 // The map16 tile at a point of the world, from the map of its area (-1: none)
@@ -2653,8 +2689,8 @@ static void UpdateWorldMap(void) {
 static uint8 g_saved_ram[0x20000];
 static uint16 g_saved_vram[0x8000];
 
-// Shared by RenderArea and hd_pit.c BuildImage, never nested: both run
-// before the PPU draws, outside SaveMain (which reuses g_saved_ram during
+// Shared by RenderArea and hd_pit.c BuildImage, never nested: both run while
+// a frame is drawn, outside SaveMain (which reuses g_saved_ram during
 // HdWorld_TickNeighbors); GetMap, which can run inside them, has its own copy
 static bool g_ram_lent;  // the RAM holds an area or room loaded only for its image
 
@@ -2688,7 +2724,7 @@ static void LoadAreaLikeExit(int head) {
   Overworld_CopyPalettesToCache();
   Overworld_DecompressAndDrawAllQuadrants();
   Overworld_HandleOverlaysAndBombDoors();
-  ApplyTiles(head, false);  // cespugli tagliati e simili (mondo persistente)
+  ApplyTiles(head);  // cespugli tagliati e simili (mondo persistente)
   StoreMap(head);
 }
 
@@ -2699,19 +2735,19 @@ static void LoadAreaLikeExit(int head) {
 // own graphics and colors while its image is made (RenderArea): 512 x 512,
 // 0 = transparent
 enum { kCanopyHead = 0x00, kCanopyOverlay = 0x9e, kCanopySize = 512 };
-static uint32 *g_canopy;
+static uint32 *g_canopy, *g_sky;  // g_sky: behind the Pyramid (BakeSky)
 static bool g_canopy_ready;
 
 static bool CanopyArea(int head) {
   return head == kCanopyHead && (save_ow_event_info[0x80] & 0x40);
 }
 
-static void BuildCanopy(void) {
-  if (!g_canopy && !(g_canopy = malloc(kCanopySize * kCanopySize * sizeof(uint32))))
-    return;
+static bool BuildOverlay(uint32 **pix, int overlay) {
+  if (!*pix && !(*pix = malloc(kCanopySize * kCanopySize * sizeof(uint32))))
+    return false;
   Ppu *ppu = g_zenv.ppu;
   uint16 *m16s = (uint16 *)&g_ram[0x4000];
-  Overworld_DecompressAndDrawOneQuadrant(m16s, kCanopyOverlay);
+  Overworld_DecompressAndDrawOneQuadrant(m16s, overlay);
   const uint16 *map8 = GetMap16toMap8Table();
   uint16 chr_base = ppu->bgLayer[0].tileAdr;
   for (int r = 0; r < 32; r++) {
@@ -2725,7 +2761,7 @@ static void BuildCanopy(void) {
         const uint16 *t = &ppu->vram[(chr_base + (e & 0x3ff) * 16) & 0x7fff];
         for (int row = 0; row < 8; row++) {
           int rr = vf ? 7 - row : row;
-          uint32 *dst = g_canopy + (oy + row) * kCanopySize + ox;
+          uint32 *dst = *pix + (oy + row) * kCanopySize + ox;
           for (int col = 0; col < 8; col++) {
             int v = HdFx_Pixel4bpp(t[rr], t[rr + 8], hf ? col : 7 - col);
             dst[col] = v ? 0x01000000u | HdFx_Bgr15ToRgb(HdFx_RealBg(main_palette_buffer, pal * 16 + v)) : 0;
@@ -2734,17 +2770,41 @@ static void BuildCanopy(void) {
       }
     }
   }
-  g_canopy_ready = true;
+  return true;
 }
 
-static void RenderArea(AreaImage *img, int head) {
+// The sky behind the Pyramid is on BG1 (overlay 0x96), only while Link is in
+// that area, and moves half as much as the ground. From the areas around it was
+// the plain colour of the ground, and zoomed out the layer does not reach as far
+// as the picture: the image of the area has its own, from the top of the area
+enum { kPyramidHead = 0x5b, kPyramidOverlay = 0x96 };
+static void BakeSky(AreaImage *img) {
+  if (!BuildOverlay(&g_sky, kPyramidOverlay))
+    return;
+  for (int y = 0; y < img->size; y++) {
+    uint32 *row = img->pix + y * img->size;
+    const uint32 *sky = g_sky + IntMin(y, kCanopySize - 1) * kCanopySize;
+    for (int x = 0; x < img->size; x++)
+      if (row[x] >> 24 == 3)
+        row[x] = 3u << 24 | (sky[x & (kCanopySize - 1)] & 0xffffff);
+  }
+}
+
+// Zoomed out in that area: its sky from the image, in the game's frame too
+static bool SkyFromImage(void) {
+  return HdZoom_Big() && ShownArea() == kPyramidHead;
+}
+
+static void RenderArea(AreaImage *img, int head, bool changed_only) {
   HdWorld_SaveRamVram();
   LoadAreaLikeExit(head);
   HdCave_Chars(g_zenv.ppu);  // doors of the cave of hd_cave.c
   Overworld_GbaBridgeChars(g_zenv.ppu, head);  // la VRAM si ripristina qui sotto
-  DrawLoadedArea(img);
+  DrawLoadedArea(img, changed_only);
   if (CanopyArea(head))
-    BuildCanopy();
+    g_canopy_ready |= BuildOverlay(&g_canopy, kCanopyOverlay);
+  if (head == kPyramidHead)
+    BakeSky(img);
   HdWorld_RestoreRamVram();
 }
 
@@ -2769,7 +2829,7 @@ bool HdWorld_DrawWorldRect(int world, int x0, int y0, int w, int h, uint32 *pix)
     img.pix = malloc((size_t)as * as * sizeof(uint32));
     if (!img.pix)
       return false;
-    RenderArea(&img, head);
+    RenderArea(&img, head, false);
     for (int y = ly; y < ry; y++)
       for (int x = lx; x < rx; x++)
         pix[(y - y0) * w + (x - x0)] = img.pix[(y - ay) * as + (x - ax)] & 0xffffff;
@@ -2787,11 +2847,56 @@ static bool IsCached(int head) {
   return false;
 }
 
+// The images of the areas whose palette the game animates take the colours
+// of the moment, entry by entry: with those of
+// the loaded area the Tower seen from 0x45 stood still and jumped to another
+// colour when Link crossed the border, and the lightning was only guessed by
+// value (PreparePaletteMap)
+static uint32 g_live_color[128];
+static bool g_live_set[128];
+
+static void PrepareLiveColors(const AreaImage *img) {
+  int cur = BYTE(overworld_screen_index), head = img->key & 0x7f;
+  memset(g_live_set, 0, sizeof(g_live_set));
+  if (!img->idx || !Overworld_HasAnimatedPalette(cur) || g_warp_on)
+    return;
+  const uint16 *real = main_module_index == 18 ? mapbak_palette : aux_palette_buffer;
+  for (int i = 0x20; i < 0x80; i++) {
+    if (!(i & 15) || img->pal[i] != real[i])
+      continue;  // not the same colour in Link's area
+    g_live_set[i] = true;
+    g_live_color[i] = HdFx_Bgr15ToRgb(HdFx_RealBg(main_palette_buffer, i));
+  }
+  if ((cur == 0x47) == (head == 0x47))
+    return;
+  // Turtle Rock has its own fixed colours there, the other two the barrier's
+  const uint16 *own = Overworld_BarrierColors(head);
+  for (int i = 0; i < 8; i++) {
+    g_live_set[0x68 + i] = own != NULL;
+    if (own)
+      g_live_color[0x68 + i] = HdFx_Bgr15ToRgb(own[i]);
+  }
+}
+
+// Color c of an area image (palette entry i, 0 = none) as shown now
+static inline uint32 ImageColor(uint32 c, int i) {
+  if (!g_live_set[i])
+    return Dim(c);
+  c = (c & 0xff000000) | g_live_color[i];
+  return g_bright >= 15 ? c : HdFx_DimRgb(c, g_bright);
+}
+
 static AreaImage *GetAreaImage(int head) {
   uint32 key = AreaKey(head), ver = StateVersion(head);
   AreaImage *free_img = NULL;
   for (int i = 0; i < kMaxImages; i++) {
     AreaImage *img = &g_images[i];
+    // the same area, with some tiles changed since (StateVersion: the epoch
+    // in the high half, a new one draws everything again)
+    if (img->key == key && img->version != ver && (img->version ^ ver) >> 16 == 0) {
+      RenderArea(img, head, true);
+      img->version = ver;
+    }
     if (img->key == key && img->version == ver) {
       img->last_use = ++g_use_counter;
       return img;
@@ -2815,9 +2920,10 @@ static AreaImage *GetAreaImage(int head) {
     }
   }
   img->key = key, img->version = ver, img->x = x, img->y = y, img->size = size;
-  img->n_anim = 0;
   img->last_use = ++g_use_counter;
-  RenderArea(img, head);
+  free(img->idx);
+  img->idx = Overworld_HasAnimatedPalette(head) ? malloc(size * size) : NULL;
+  RenderArea(img, head, false);
   return img;
 }
 
@@ -2831,6 +2937,15 @@ static int HeadAt(int wx, int wy) {
 
 int HdWorld_AreaHeadAt(int wx, int wy) {
   return HdWorld_Active() ? HeadAt(wx, wy) : -1;
+}
+
+bool HdWorld_IsEmptyCell(int wx, int wy) {
+  int head = HeadAt(wx, wy);
+  uint32 key = head < 0 ? 0 : AreaKey(head);
+  for (int i = 0; key && i < kMaxImages; i++)
+    if (g_images[i].key == key && g_images[i].pix)
+      return g_images[i].empty[((wy - g_images[i].y) >> 3) * 128 + ((wx - g_images[i].x) >> 3)];
+  return false;  // not made yet
 }
 
 // Columns of the current area that the PPU has around the game camera (ext
@@ -2853,17 +2968,37 @@ static void LoadedColumns(int ext, int *x0, int *x1) {
   if (*x1 > ax + as) *x1 = ax + as;
 }
 
+// The part of the world the PPU has drawn right in a picture of that width:
+// the columns loaded and the rows of the current area; with the zoom, only
+// inside the game's frame
+static void DrawnByPpu(int width, int *x0, int *y0, int *x1, int *y1) {
+  int ax, ay, as;
+  AreaRect(overworld_screen_index, &ax, &ay, &as);
+  *y0 = ay, *y1 = ay + as - kHiddenRows;
+  if (!HdZoom_Big()) {
+    LoadedColumns((width - 256) / 2, x0, x1);
+    return;
+  }
+  int fx, fy, fw, fh;
+  LoadedColumns(g_zenv.ppu->extraLeftRight, x0, x1);
+  HdZoom_FrameWorld(&fx, &fy, &fw, &fh);
+  *x0 = IntMax(*x0, fx), *x1 = IntMin(*x1, fx + fw);
+  *y0 = IntMax(*y0, fy), *y1 = IntMin(*y1, fy + fh);
+  if (SkyFromImage())
+    *x1 = *x0, *y1 = *y0;
+}
+
 // Where the frame being composed shows the world (set by HdWorld_Composite)
-static struct { int cam_x, cam_y, in_x0, in_x1, ax, ay, ay1; } g_bgq;
+static struct { int cam_x, cam_y, in_x0, in_x1, in_y0, in_y1, ax, ay; } g_bgq;
 
 // Is the screen pixel (sx, sy) a non-transparent BG2 tile pixel with the
 // priority bit (tree canopies, roofs, bridges)? The sprites drawn apart (the
-// neighbor areas, the guests, the pieces beyond the area border, the frozen
-// enemies) are pasted over the finished frame: without this check they ended
-// up over the canopies that hide Link and the enemies of the game
+// neighbor areas, the guests, the pieces beyond the area border) are pasted
+// over the finished frame: without this check they ended up over the canopies
+// that hide Link and the enemies of the game
 static bool BgHighAt(int sx, int sy) {
   int wx = g_bgq.cam_x + sx, wy = g_bgq.cam_y + sy;
-  if (wx >= g_bgq.in_x0 && wx < g_bgq.in_x1 && wy >= g_bgq.ay && wy < g_bgq.ay1) {
+  if (wx >= g_bgq.in_x0 && wx < g_bgq.in_x1 && wy >= g_bgq.in_y0 && wy < g_bgq.in_y1) {
     // drawn by the PPU: the tile of the game's map
     uint16 m16 = dung_bg2[((wy - g_bgq.ay) >> 4) * 64 + ((wx - g_bgq.ax) >> 4)];
     uint16 e = GetMap16toMap8Table()[m16 * 4 + (wy >> 3 & 1) * 2 + (wx >> 3 & 1)];
@@ -2896,6 +3031,12 @@ static void PrefetchNeighbors(void) {
   int ax, ay, as;
   AreaRect(overworld_screen_index, &ax, &ay, &as);
   int sx0 = ax / 512 - 1, sy0 = ay / 512 - 1, sx1 = (ax + as) / 512, sy1 = (ay + as) / 512;
+  int px, py, pw, ph;
+  if (HdZoom_PictureWorld(&px, &py, &pw, &ph)) {  // a bit more than the zoom shows
+    enum { kAhead = 256 };
+    sx0 = IntMin(sx0, (px - kAhead) >> 9), sx1 = IntMax(sx1, (px + pw + kAhead) >> 9);
+    sy0 = IntMin(sy0, (py - kAhead) >> 9), sy1 = IntMax(sy1, (py + ph + kAhead) >> 9);
+  }
   for (int sy = sy0; sy <= sy1; sy++)
     for (int sx = sx0; sx <= sx1; sx++) {
       if (sx < 0 || sy < 0 || sx > 7 || sy > 7)
@@ -2914,7 +3055,7 @@ static void PrefetchNeighbors(void) {
 // tutto, ma dove il terreno viene dalle immagini delle aree il disegno della
 // PPU viene sostituito: lo si somma qui allo stesso modo, leggendolo dalla
 // memoria video, su tutto quello che si disegna al posto della PPU (immagini,
-// caselle animate, nemici fermi), cosi' il tempo atmosferico continua oltre
+// caselle animate), cosi' il tempo atmosferico continua oltre
 // il bordo dell'area.
 //
 // Sulla Montagna della Morte e alla Piramide lo stesso schermo secondario
@@ -2950,8 +3091,6 @@ static void OverlayBegin(OverlayCtx *o, int ext) {
     o->on = o->sky = false;
 }
 
-// Colore (BGR a 15 bit) dello strato BG1 nel pixel sx, sy dello schermo; -1
-// dove e' trasparente
 // Colours the PPU drew the frame with (the mirror swaps them while drawing)
 static const uint16 *DrawnCgram(void) {
   return g_warp_on ? g_warp_drawn_cgram : g_zenv.ppu->cgram;
@@ -2961,6 +3100,8 @@ const uint16 *HdWorld_WarpDrawnColors(void) {
   return g_warp_on ? g_warp_drawn_cgram : NULL;
 }
 
+// Colore (BGR a 15 bit) dello strato BG1 nel pixel sx, sy dello schermo; -1
+// dove e' trasparente
 static int OverlayColor(const OverlayCtx *o, int sx, int sy) {
   Ppu *ppu = g_zenv.ppu;
   int c = HdFx_BgTilePixel(ppu, &ppu->bgLayer[0], o->x0 + sx, o->y0 + sy);
@@ -2971,7 +3112,7 @@ static int OverlayColor(const OverlayCtx *o, int sx, int sy) {
 
 int HdWorld_OverlayColorAt(int sx, int sy) {
   OverlayCtx o;
-  OverlayBegin(&o, g_zenv.ppu->extraLeftRight);
+  OverlayBegin(&o, HdZoom_Ext(g_zenv.ppu));
   return OverlayColor(&o, sx, sy);
 }
 
@@ -3048,7 +3189,7 @@ static inline uint32 OverlayBlend(const OverlayCtx *o, uint32 c, int sx, int sy)
 static OverlayCtx g_weather;
 
 bool HdWorld_WeatherBegin(void) {
-  OverlayBegin(&g_weather, g_zenv.ppu->extraLeftRight);
+  OverlayBegin(&g_weather, HdZoom_Ext(g_zenv.ppu));
   g_weather.flat = HdFx_RainFlat();
   return g_weather.on;
 }
@@ -3080,18 +3221,25 @@ uint32 HdWorld_WeatherOff(uint32 c, int sx, int sy) {
 // Ridisegna le caselle animate delle immagini visibili con il fotogramma
 // d'animazione attuale (stessa memoria video per tutte le aree dello stesso
 // mondo), dove il fondale viene dalle immagini
+typedef struct AnimJob {
+  const AreaImage *img;
+  uint8 *pixels;
+  int pitch, width, height, cam_x, cam_y, in_x0, in_x1, in_y0, in_y1;
+  const OverlayCtx *ov;
+} AnimJob;
+
+static void AnimCells(void *ctx, int part, int begin, int end);
+
 static void DrawAnimatedCells(uint8 *pixels, int pitch, int width, int height, int cam_x, int cam_y,
                               const OverlayCtx *ov) {
-  Ppu *ppu = g_zenv.ppu;
-  uint16 chr_base = ppu->bgLayer[1].tileAdr;
   // colonne in cui disegna il gioco (come in HdWorld_Composite): con la
   // telecamera morbida la vista va qualche pixel oltre, e li' anche le celle
   // dell'area corrente vengono dall'immagine (con il disegno di quando e'
   // stata fatta: sui bordi della palude restavano pezzi marroni)
   // (LoadedColumns also clamps them to the current area: same result, they
   // are only compared with cells inside it)
-  int in_x0, in_x1;
-  LoadedColumns((width - 256) / 2, &in_x0, &in_x1);
+  int in_x0, in_x1, in_y0, in_y1;
+  DrawnByPpu(width, &in_x0, &in_y0, &in_x1, &in_y1);
   for (int i = 0; i < kMaxImages; i++) {
     AreaImage *img = &g_images[i];
     if (!img->key || !img->n_anim || ((img->key ^ ShownWorld()) & 0x40) ||
@@ -3100,7 +3248,27 @@ static void DrawAnimatedCells(uint8 *pixels, int pitch, int width, int height, i
     if (img->x + img->size <= cam_x || img->x >= cam_x + width ||
         img->y + img->size <= cam_y || img->y >= cam_y + height)
       continue;
-    for (int n = 0; n < img->n_anim; n++) {
+    PrepareLiveColors(img);
+    AnimJob j = { img, pixels, pitch, width, height, cam_x, cam_y, in_x0, in_x1, in_y0, in_y1, ov };
+    if (HdZoom_Big())
+      HdPar_For(AnimCells, &j, img->n_anim);
+    else
+      AnimCells(&j, 0, 0, img->n_anim);
+  }
+}
+
+// Cells begin..end-1 of an image (each has its own pixels)
+static void AnimCells(void *ctx, int part, int begin, int end) {
+  const AnimJob *j = (const AnimJob *)ctx;
+  const AreaImage *img = j->img;
+  const OverlayCtx *ov = j->ov;
+  uint8 *pixels = j->pixels;
+  int pitch = j->pitch, width = j->width, height = j->height, cam_x = j->cam_x, cam_y = j->cam_y;
+  int in_x0 = j->in_x0, in_x1 = j->in_x1, in_y0 = j->in_y0, in_y1 = j->in_y1;
+  Ppu *ppu = g_zenv.ppu;
+  uint16 chr_base = ppu->bgLayer[1].tileAdr;
+  {
+    for (int n = begin; n < end; n++) {
       AnimCell *ac = &img->anim[n];
       int sx0 = img->x + ac->x - cam_x, sy0 = img->y + ac->y - cam_y;
       if (sx0 + 8 <= 0 || sy0 + 8 <= 0 || sx0 >= width || sy0 >= height)
@@ -3115,8 +3283,10 @@ static void DrawAnimatedCells(uint8 *pixels, int pitch, int width, int height, i
       // tutta la cella
       int cwx = img->x + ac->x, cwy = img->y + ac->y;
       bool by_game = HdWorld_InsideCurrentArea(cwx, cwy);
-      bool part = by_game && (cwx < in_x0 || cwx + 8 > in_x1);  // in parte oltre le colonne del gioco
-      if (by_game && !hidden && !part)
+      // in parte oltre le colonne del gioco (the rows only with the zoom)
+      bool beyond = by_game && (cwx < in_x0 || cwx + 8 > in_x1 || cwy < in_y0 ||
+                                cwy + 8 > (hidden ? in_y1 + kHiddenRows : in_y1));
+      if (by_game && !hidden && !beyond)
         continue;  // qui disegna gia' il gioco (tranne le righe nascoste)
       if (HeadAt(cwx, cwy) != (img->key & 0x7f))
         continue;  // coperta da un'altra area (o fuori dalla mappa)
@@ -3131,8 +3301,10 @@ static void DrawAnimatedCells(uint8 *pixels, int pitch, int width, int height, i
         bool game_row = by_game;
         if (hidden && row > last)
           src = last, game_row = false;
-        else if (by_game && !part)
+        else if (by_game && !beyond)
           continue;
+        if (game_row && (cwy + row < in_y0 || cwy + row >= in_y1))
+          game_row = false;
         uint32 *dst = (uint32 *)(pixels + sy * pitch);
         int rr = vf ? 7 - src : src;
         uint16 p01 = t[rr], p23 = t[rr + 8];
@@ -3142,11 +3314,14 @@ static void DrawAnimatedCells(uint8 *pixels, int pitch, int width, int height, i
             continue;
           if (game_row && cwx + col >= in_x0 && cwx + col < in_x1)
             continue;
-          if (HdFx_IsHudOrSprite(dst[sx]))
+          if (OverScenery(dst[sx]))
             continue;  // HUD e sprite restano davanti
           int bit = hf ? col : 7 - col;
           int v = HdFx_Pixel4bpp(p01, p23, bit);
-          dst[sx] = OverlayBlend(ov, Dim(ac->color[v]), sx, sy);
+          uint32 c = ac->color[v];
+          if (!v && c >> 24 == 3)  // the sky of the image (BakeSky)
+            c = img->pix[(ac->y + src) * img->size + ac->x + col] & 0x7fffffff;
+          dst[sx] = OverlayBlend(ov, ImageColor(c, (e >> 10 & 7) * 16 + v), sx, sy);
         }
       }
     }
@@ -3481,6 +3656,15 @@ static void GuestSendHome(int k) {
   sprite_state[k] = 0;
 }
 
+// The enemy blk of the area is no longer among the defeated ones
+static void ForgetKilled(AreaState *st, uint16 blk) {
+  int j = 0;
+  for (int i = 0; i < st->n_killed; i++)
+    if (st->killed[i] != blk)
+      st->killed[j++] = st->killed[i];
+  st->n_killed = j;
+}
+
 // Guest k stops following Link while it is inside its home area: it becomes
 // that area's enemy again, where it stands, and the area's copy moves it on
 // (before, it vanished in view when Link changed area). The copy is rebuilt
@@ -3497,16 +3681,11 @@ static bool GuestBackHome(int k) {
   if (!st->used || st->n_alive >= kMaxAlive || IsHoming(a, blk) ||
       !InSquare(SpriteWorldX(k) + 8, SpriteWorldY(k) + 8, ax, ay, as))
     return false;
-  int j = 0;
-  for (int i = 0; i < st->n_killed; i++)
-    if (st->killed[i] != blk)
-      st->killed[j++] = st->killed[i];
-  st->n_killed = j;
+  ForgetKilled(st, blk);
   sprite_N_word[k] = blk;
   EnemyRec *r = &st->alive[st->n_alive++];
   r->blk = blk;
   r->x = SpriteWorldX(k), r->y = SpriteWorldY(k), r->z = sprite_z[k];
-  r->hidden = false;
   SaveFields(k, r->data);
   LiveDropArea(a);
   Guest *g = GuestFind(k);
@@ -3555,16 +3734,39 @@ typedef struct Handoff { int area; uint16 blk; uint8 chase; } Handoff;
 static Handoff g_handoff[kMaxHandoff];
 static int g_n_handoff;
 
+// A sprite without an area that the game never removes off screen (the eyes of
+// the talking trees, the other pieces in Companions), left out of view: nothing
+// would ever free its slot, and the enemies of the next areas had none left
+static bool IsLeftPiece(int k) {
+  return sprite_N_word[k] == 0xffff && (sprite_defl_bits[k] & 0x80) && !IsMarkedCarried(k) && !IsTimedDrop(k) &&
+         !g_thrown[k] && !IsFollower(k, g_chase[k]) && !GuestInView(k);
+}
+
 void HdWorld_BeforeNewSprites(void) {
   if (!PersistOn() || g_last_head < 0 || g_last_head == BYTE(overworld_screen_index))
     return;
   g_n_handoff = 0;
   int ax, ay, as;
   AreaRect(BYTE(overworld_screen_index), &ax, &ay, &as);
-  for (int k = 0; k < 16; k++) {
-    if (!sprite_state[k])
+  // the enemies of the area first: those that stay take their pieces with them
+  // (DropCompanionsOf). In slot order the eyes of a talking tree, in the slots
+  // before its mouth, already followed Link as shots do, and each visit to the
+  // area left more of them
+  bool area_enemy[16];
+  for (int k = 0; k < 16; k++)
+    area_enemy[k] = IsAreaEnemy(k);
+  for (int i = 0; i < 32; i++) {
+    int k = i & 15;
+    if (!sprite_state[k] || area_enemy[k] != (i < 16))
       continue;
-    bool area = IsAreaEnemy(k), guest = sprite_N_word[k] == 0xffff && GuestFind(k);
+    if (IsLeftPiece(k)) {
+      Guest *g = GuestFind(k);
+      if (g)
+        g->used = false;
+      sprite_state[k] = 0;
+      continue;
+    }
+    bool area = area_enemy[k], guest = sprite_N_word[k] == 0xffff && GuestFind(k);
     // in mano a Link (o appena lanciato): passa con lui nell'area nuova
     // (prima un nemico dell'area in mano a Link spariva al cambio d'area)
     bool held = area && g_thrown[k];
@@ -3657,8 +3859,7 @@ static void InsertPending(void) {
 // Memory of the continuous world (changed tiles, defeated and moved enemies,
 // enemies held or on the way home) and the arrows stuck in the room walls go
 // with the game in quick saves and in the rewind (zelda_rtl.c HdState_IO);
-// the same calls save and load. The looks of the enemies (g_patches) are
-// pictures taken from the screen: they are not saved
+// the same calls save and load
 void HdWorld_MemoryIO(SaveLoadFunc *func, void *ctx) {
 #define F(v) func(ctx, &v, sizeof(v));
   F(g_any_state) F(g_states) F(g_hold) F(g_revived) F(g_homing) F(g_n_homing) F(g_mem_world)
@@ -3673,17 +3874,9 @@ void HdWorld_MemoryLoaded(bool new_epoch) {
   if (new_epoch)
     g_state_epoch++, g_render_all_next = true;
   g_arrows_loaded = true;
-  // a picture of an enemy is kept only for the same enemy in the same place of the list
-  for (int a = 0; a < 128; a++)
-    for (int j = 0; j < kMaxAlive; j++) {
-      EnemyPatch *p = &g_patches[a][j];
-      if (p->valid && (j >= g_states[a].n_alive || p->blk != g_states[a].alive[j].blk))
-        p->valid = false;
-    }
+  g_listed_area = -1;
 }
 
-// Dopo il caricamento di un salvataggio (il mondo persistente e' ripartito
-// da zero): chi seguiva Link resta sconfitto nella sua area
 // Every area image drawn again (the language changed: hud_it.c)
 void HdWorld_RedrawImages(void) {
   for (int i = 0; i < kMaxImages; i++)
@@ -3691,6 +3884,8 @@ void HdWorld_RedrawImages(void) {
   g_render_all_next = true;
 }
 
+// Dopo il caricamento di un salvataggio (il mondo persistente e' ripartito
+// da zero): chi seguiva Link resta sconfitto nella sua area
 void HdWorld_AfterLoad(void) {
   g_render_all_next = true;
   // the free view starts again from the loaded game (not from the old view)
@@ -3783,7 +3978,7 @@ static int PickGuest(int skip, int last) {
 //    sollevate), poi anche uno disturbato fuori dalla vista.
 // I nemici dell'area tolti tornano a casa quando la casa e' fuori dalla vista
 int HdWorld_FreeSlot(int k, int last) {
-  if (!FeatureOn() || BYTE(overworld_screen_index) >= 0x80 || player_is_indoors || main_module_index != 9)
+  if (!PersistOutdoors() || main_module_index != 9)
     return -1;
   bool link = SpawnForLink();
   if (link && !g_hd_neighbor_tick) {
@@ -3944,7 +4139,7 @@ void HdWorld_BeforeRender(int width, int height) {
   FrameCam(width, &cam_x, &cam_y);  // come HdWorld_Composite
   int ax, ay, as, in_x0, in_x1;
   AreaRect(overworld_screen_index, &ax, &ay, &as);
-  LoadedColumns(ext, &in_x0, &in_x1);
+  LoadedColumns(ext, &in_x0, &in_x1);  // (this is the game's frame, also with the zoom)
   int in_y1 = ay + as - kHiddenRows;
   bool any = false;
   for (int i = 0; i < 128; i++) {
@@ -3997,13 +4192,20 @@ static inline bool SpriteBehindBg(uint32 c, int x, int y) {
 // high-priority BG2 tiles
 // shadow (or NULL): pixels of pix that cast a soft shadow, marked in the
 // game's map (HdFx_ShadowSource) where they are pasted
+// pix is as large as the game's frame: with the zoom it goes inside the
+// picture (width wide), at the frame's place
 static void PasteSprites(uint8 *pixels, int pitch, int width, const uint32 *pix, int y0, int y1,
                          const OverlayCtx *ov, const uint8 *shadow) {
   uint8 *shadow_out = shadow ? HdFx_ShadowSource() : NULL;
-  for (int y = y0; y < y1; y++) {
+  int fx, fy, fw, fh;
+  HdZoom_Frame(&fx, &fy, &fw, &fh);
+  if (!HdZoom_Big())
+    fw = width;
+  for (int y = fy + y0; y < fy + y1; y++) {
     uint32 *row = (uint32 *)(pixels + y * pitch);
-    const uint32 *src = pix + y * width;
-    for (int x = 0; x < width; x++) {
+    const uint32 *src = pix + (y - fy) * fw - fx;
+    const uint8 *shadow_row = shadow ? shadow + (y - fy) * fw - fx : NULL;
+    for (int x = fx; x < fx + fw; x++) {
       uint32 c = src[x], l = c >> 24 & 15, dl = row[x] >> 24;
       if (!IsSpriteLayer(l))
         continue;
@@ -4015,7 +4217,7 @@ static void PasteSprites(uint8 *pixels, int pitch, int width, const uint32 *pix,
       if (!covered && SpriteBehindBg(c, x, y))
         continue;
       if (shadow_out && !shadow_out[y * width + x])
-        shadow_out[y * width + x] = shadow[y * width + x];  // who casts (HdFx_ShadowMarks)
+        shadow_out[y * width + x] = shadow_row[x];  // who casts (HdFx_ShadowMarks)
       if (!covered)
         row[x] = OverlayBlend(ov, DimSprite(c & 0x0fffffff), x, y);
     }
@@ -4024,7 +4226,7 @@ static void PasteSprites(uint8 *pixels, int pitch, int width, const uint32 *pix,
 
 // I nemici disegnati a parte, sopra al fondale e dietro all'HUD
 static void DrawGuests(uint8 *pixels, int pitch, int width, int height, const OverlayCtx *ov) {
-  if (!g_guest_drawn || g_guest_w != width || g_guest_h != height)
+  if (!g_guest_drawn || (!HdZoom_Big() && (g_guest_w != width || g_guest_h != height)))
     return;
   // (g_guest_pix holds only sprite pixels, layer 4 or 6, or 0: RenderApart)
   PasteSprites(pixels, pitch, width, g_guest_pix, g_guest_y0, g_guest_y1, ov, NULL);
@@ -4076,6 +4278,9 @@ typedef struct LiveArea {
   uint8 *shadow;
   uint8 as_bg[128];  // enemies disguised as the scenery (HdFx_DisguisedMarks)
   uint8 grey[128], shake[128];  // hit enemies (HdFx_GreyMarks)
+  // zoomed out its sprites are in this list instead (hd_zoom.c)
+  bool pieces_on;
+  ZoomPieces pieces;
 } LiveArea;
 
 // Posizione e stato di Link (quello vero) da dare alle copie
@@ -4192,6 +4397,15 @@ static bool SquareInView(int sx, int sy, int vx, int vy, int ext, int m) {
   return sx * 512 + 512 > x0 && sx * 512 <= x1 && sy * 512 + 512 > y0 && sy * 512 <= y1;
 }
 
+// The same with the zoom: the square touches the picture, margin m included
+static bool SquareShown(int sx, int sy, int vx, int vy, int ext, int m) {
+  int x, y, w, h;
+  if (SquareInView(sx, sy, vx, vy, ext, m))
+    return true;
+  return HdZoom_PictureWorld(&x, &y, &w, &h) && sx * 512 + 512 > x - m && sx * 512 < x + w + m &&
+         sy * 512 + 512 > y - m && sy * 512 < y + h + m;
+}
+
 // Un nemico che seguiva Link e lo ha perso di vista (il gioco lo toglie)
 // torna alla sua area: li' non conta piu' come sconfitto e ricompare al
 // punto di partenza, invece di sparire per sempre: when its home is out of
@@ -4224,11 +4438,7 @@ static void ReturnHomeWhenAway(void) {
 
 static void ReturnHome(int a, uint16 blk) {
   AreaState *st = &g_states[a];
-  int j = 0;
-  for (int i = 0; i < st->n_killed; i++)
-    if (st->killed[i] != blk)
-      st->killed[j++] = st->killed[i];
-  st->n_killed = j;
+  ForgetKilled(st, blk);
   uint8 bit = 0x80 >> (blk & 7);
   // ricompare solo quando la telecamera non inquadra la casa (HdWorld_HoldReload):
   // con Link appena oltre il bordo sembrerebbe teletrasportato
@@ -4304,18 +4514,9 @@ bool HdWorld_SetWorldTile(int px, int py, uint16 value) {
 }
 
 // Gli sprite delle copie si vedono solo mentre si gioca all'aperto o con un
-// menu aperto sopra il mondo (fermi)
+// menu aperto sopra il mondo (fermi), and in the scenes of InStillWorld
 static bool LiveVisibleNow(void) {
-  return HdFx_LiveOverworld() || InMenuOverWorld();
-}
-
-static bool LiveShown(int a) {
-  if (!LiveVisibleNow())
-    return false;
-  for (int i = 0; i < kMaxLive; i++)
-    if (g_live[i].used && g_live[i].near && g_live[i].drawn && (g_live[i].head & 0x7f) == a)
-      return true;
-  return false;
+  return HdFx_LiveOverworld() || InMenuOverWorld() || InStillWorld();
 }
 
 static bool SaveMain(void) {
@@ -4365,7 +4566,7 @@ static bool LiveBuild(LiveArea *la, int head, int vx, int vy) {
   la->fresh = la->drawn = la->near = false;
   memset(la->chase, 0, sizeof(la->chase));
   memset(la->chase_type, 0xff, sizeof(la->chase_type));
-  la->marks_on = la->shadow_on = false;
+  la->marks_on = la->shadow_on = la->pieces_on = false;
   // enemies that were chasing Link as he left this area go on chasing here
   for (int k = 0; k < 16; k++) {
     if (!sprite_state[k])
@@ -4388,7 +4589,6 @@ static bool LiveBuild(LiveArea *la, int head, int vx, int vy) {
   return true;
 }
 
-// Un passo dei nemici nella copia
 // Regola unica per le armi di Link contro i nemici delle aree vicine: nelle
 // copie Link non colpisce, quindi un nemico toccato da un'arma di Link in
 // volo (boomerang, frecce, rampino, bacchette, bombe...) o vicino a Link
@@ -4434,8 +4634,6 @@ static bool TouchesLinkHit(int k) {
   return false;
 }
 
-// Sprite k of the copy moves to the real game (InsertPending) and leaves the
-// copy; area = its home area, 0xff for shots and other objects without one
 // Room in the real game for one more: all free slots for shots, the free
 // slots above kHdSpareSlots for enemies (the rule of the 16 slots). Before,
 // enemies counted the spare slots too, were taken out of the copy and then
@@ -4447,6 +4645,8 @@ static bool PendingFits(bool enemy) {
   return !enemy || g_pending_enemies < g_pending_room - kHdSpareSlots;
 }
 
+// Sprite k of the copy moves to the real game (InsertPending) and leaves the
+// copy; area = its home area, 0xff for shots and other objects without one
 static void PendingAdd(int k, uint8 area) {
   g_pending_enemies += area != 0xff;
   Pending *pe = &g_pending[g_n_pending++];
@@ -4457,6 +4657,7 @@ static void PendingAdd(int k, uint8 area) {
   sprite_state[k] = 0;
 }
 
+// Un passo dei nemici nella copia
 static void LiveTick(LiveArea *la, int vx, int vy, const LiveLink *m) {
   memcpy(g_ram, la->ram, sizeof(g_saved_ram));
   memcpy(g_zenv.ppu, la->ppu, sizeof(Ppu));
@@ -4486,13 +4687,18 @@ static void LiveTick(LiveArea *la, int vx, int vy, const LiveLink *m) {
     oam_buf[i].y = 0xf0;
   // the copy's enemies mark their own OAM entries (for its soft shadows);
   // the real game's marks are kept for its drawing
-  uint8 game_owner[128], game_bits[128];
+  uint8 game_owner[128], game_bits[128], game_f0[128];
+  memcpy(game_f0, g_oam_real_f0, sizeof(game_f0));
   memcpy(game_owner, g_sprite_oam_owner, sizeof(game_owner));
   memcpy(game_bits, g_sprite_oam_bits, sizeof(game_bits));
   memset(g_sprite_oam_owner, 0xff, sizeof(game_owner));
   g_hd_neighbor_tick = true;
   g_live_chase = la->chase;
+  g_zoom_list = &la->pieces;
+  la->pieces_on = g_zoom_rec;
   Sprite_Main();
+  g_zoom_list = &g_zoom_pieces;
+  memcpy(g_oam_real_f0, game_f0, sizeof(game_f0));
   CopyEffects(la, m->medallion);  // medaglioni e fiamme anche qui
   NMI_PrepareSprites();
   g_hd_neighbor_tick = false;
@@ -4573,22 +4779,30 @@ static void LiveTick(LiveArea *la, int vx, int vy, const LiveLink *m) {
 
 static void GuestsFromCopies(void);
 
+static int g_lake_prev = -1;  // Ice Palace lake: area of the last step, isolated
+static bool g_lake_warp;
+
 void HdWorld_TickNeighbors(void) {
   int medallion = g_screen_medallion;  // (messo durante il frame del gioco vero)
   g_screen_medallion = -1;
   // fuori dal mondo esterno le copie non servono piu'; nei menu restano ferme
-  if (!PersistOn() || (main_module_index != 9 && main_module_index != 14)) {
+  bool still = InStillWorld();
+  if (!PersistOn() || (main_module_index != 9 && main_module_index != 14 && !still)) {
     LiveDropAll();
     return;
   }
-  if (!HdFx_LiveOverworld() || !HdWorld_Active())
+  if ((!HdFx_LiveOverworld() && !still) || !HdWorld_Active())
     return;
-  TrackMain();
-  GuestsFromCopies();
-  // anche nell'area di Link tutti i nemici sono presenti, non solo quelli
-  // vicini alla telecamera
-  Sprite_OverworldLoadAllEnemies();
-  MakeRoomNearLink();
+  // still: the copies only follow the view, without moving, and those missing
+  // are made (coming out of a house, before its circle has opened)
+  if (!still) {
+    TrackMain();
+    GuestsFromCopies();
+    // anche nell'area di Link tutti i nemici sono presenti, non solo quelli
+    // vicini alla telecamera
+    Sprite_OverworldLoadAllEnemies();
+    MakeRoomNearLink();
+  }
   int cur = BYTE(overworld_screen_index);
   int vx = BG2HOFS_copy2 + g_cam_dx, vy = BG2VOFS_copy2 + g_cam_dy;
   int ext = g_zenv.ppu->extraLeftRight;
@@ -4611,21 +4825,21 @@ void HdWorld_TickNeighbors(void) {
   // Ice Palace lake: isolated when Link did not come in from an area next to
   // it in the same world (the warp from the Light World); going into the
   // palace and back out keeps the area, so it stays isolated
-  static int s_prev = -1;
-  static bool s_lake_warp;
-  if (cur != s_prev) {
-    s_lake_warp = (cur & 0x7f) == 0x75 && s_prev >= 0 && AreaGap(s_prev, cur) != 0;
-    s_prev = cur;
+  if (cur != g_lake_prev) {
+    g_lake_warp = (cur & 0x7f) == 0x75 && g_lake_prev >= 0 && AreaGap(g_lake_prev, cur) != 0;
+    g_lake_prev = cur;
   }
-  int island = AreaIsland(cur, dark, s_lake_warp);
+  int island = AreaIsland(cur, dark, g_lake_warp);
   for (int sy = 0; sy < 8; sy++)
     for (int sx = 0; sx < 8; sx++) {
       int head = HeadAt(sx * 512, sy * 512), i = 0;
-      if (head < 0 || head == cur || !AreaKept(head, cur) || AreaIsland(sy * 8 + sx, dark, s_lake_warp) != island)
+      if (head < 0 || head == cur || AreaIsland(sy * 8 + sx, dark, g_lake_warp) != island)
         continue;
-      bool near = SquareInView(sx, sy, vx, vy, ext, kLiveMargin);
-      bool reach = SquareInView(sx, sy, vx, vy, ext, kBigReach);
-      bool hold = SquareInView(sx, sy, vx, vy, ext, kBigKeep);
+      bool near = SquareShown(sx, sy, vx, vy, ext, kLiveMargin);
+      if (!near && !AreaKept(head, cur))
+        continue;  // (the zoom shows areas further away too)
+      bool reach = near || SquareInView(sx, sy, vx, vy, ext, kBigReach);
+      bool hold = near || SquareInView(sx, sy, vx, vy, ext, kBigKeep);
       while (i < nw && want[i] != head)
         i++;
       if (i == nw)
@@ -4658,14 +4872,15 @@ void HdWorld_TickNeighbors(void) {
   if (!nw)
     return;
   LiveLink m = { link_x_coord, link_y_coord, link_z_coord, link_is_on_lower_level,
-                 link_direction_facing, frame_counter, flag_unk1, (uint8)cur, medallion };
+                 link_direction_facing, frame_counter, flag_unk1 || still, (uint8)cur, medallion };
   // posti liberi per i nemici che entrano nell'area di Link
   g_n_pending = g_pending_room = g_pending_enemies = 0;
   for (int k = 0; k < 16; k++)
     g_pending_room += !sprite_state[k];
-  CollectLinkHits();
-  uint8 owner[128];
-  memcpy(owner, g_sprite_oam_owner, sizeof(owner));
+  if (still)
+    g_n_link_hits = 0;
+  else
+    CollectLinkHits();
   if (!SaveMain())
     return;
   // al massimo un'area nuova per frame, per non rallentare: prima le vicine
@@ -4692,7 +4907,6 @@ void HdWorld_TickNeighbors(void) {
       LiveTick(la, vx, vy, &m);
   }
   RestoreMain();
-  memcpy(g_sprite_oam_owner, owner, sizeof(owner));
   InsertPending();
 }
 
@@ -4777,20 +4991,65 @@ static void LiveRender(LiveArea *la, int width, int height) {
   la->drawn = true;
 }
 
+// Sprites kept piece by piece (hd_zoom.c), with the graphics of p, behind the
+// HUD and the real sprites as those of PasteSprites
+static void DrawPieces(uint8 *pixels, int pitch, int width, int height, int cam_x, int cam_y,
+                       const ZoomPieces *l, const Ppu *p, const OverlayCtx *ov) {
+  for (int i = 0; i < l->n; i++) {
+    const ZoomPiece *z = &l->p[i];
+    int size = z->big ? 16 : 8, x0 = z->x - cam_x, y0 = z->y - cam_y + 1;
+    if (x0 + size <= 0 || y0 + size <= 0 || x0 >= width || y0 >= height)
+      continue;
+    // an enemy of another area following Link has its own graphics
+    Guest *g = p == g_zenv.ppu ? GuestFind(z->k) : NULL;
+    uint16 adr = z->flags & 1 ? p->objTileAdr2 : p->objTileAdr1;
+    const uint16 *pal = (g ? g->gfx.cgram : p->cgram + 0x80) + (z->flags >> 1 & 7) * 16;
+    uint32 layer = (z->flags >> 1 & 7) < 4 ? 6 : 4;
+    bool under = (z->flags >> 4 & 3) < 3;
+    for (int y = IntMax(-y0, 0); y < size && y0 + y < height; y++) {
+      uint32 *row = (uint32 *)(pixels + (y0 + y) * pitch);
+      int ty = z->flags & 0x80 ? size - 1 - y : y;
+      for (int x = IntMax(-x0, 0); x < size && x0 + x < width; x++) {
+        if (OverScenery(row[x0 + x]))
+          continue;
+        int tx = z->flags & 0x40 ? size - 1 - x : x;
+        int chr = ((z->chr + (ty >> 3) * 16) & 0xf0) | ((z->chr + (tx >> 3)) & 0xf);
+        const uint16 *t = &p->vram[(adr + chr * 16 + (ty & 7)) & 0x7fff];
+        if (g && (z->flags & 1))
+          t = &g->gfx.vram[chr * 16 + (ty & 7)];
+        int v = HdFx_Pixel4bpp(t[0], t[8], 7 - (tx & 7));
+        if (!v || (under && BgHighAt(x0 + x, y0 + y)))
+          continue;
+        row[x0 + x] = OverlayBlend(ov, DimSprite(Bgr15ToPixel(pal[v], layer)), x0 + x, y0 + y);
+      }
+    }
+  }
+}
+
 // Sprite delle aree vicine sul fotogramma, dietro all'HUD e agli sprite veri
-static void DrawLive(uint8 *pixels, int pitch, int width, int height, const OverlayCtx *ov) {
+static void DrawLive(uint8 *pixels, int pitch, int width, int height, int cam_x, int cam_y, const OverlayCtx *ov) {
   if (!LiveVisibleNow())
     return;
-  int cur = ShownArea();
+  int cur = ShownArea(), fx, fy, fw, fh;
+  HdZoom_Frame(&fx, &fy, &fw, &fh);
+  if (!HdZoom_Big())
+    fw = width, fh = height;
+  if (g_zoom_pieces.n && g_zoom_pieces.area == BYTE(overworld_screen_index))
+    DrawPieces(pixels, pitch, width, height, cam_x, cam_y, &g_zoom_pieces, g_zenv.ppu, ov);
   for (int i = 0; i < kMaxLive; i++) {
     LiveArea *la = &g_live[i];
     if (!la->used || !la->near || la->head == cur || ((la->head ^ cur) & 0x40) || (!la->fresh && !la->drawn))
       continue;
-    if (la->fresh || la->pix_w != width || la->pix_h != height)
-      LiveRender(la, width, height);
+    if (la->pieces_on) {
+      DrawPieces(pixels, pitch, width, height, cam_x, cam_y, &la->pieces, la->ppu, ov);
+      la->drawn = true;
+      continue;
+    }
+    if (la->fresh || la->pix_w != fw || la->pix_h != fh)
+      LiveRender(la, fw, fh);
     if (la->drawn)
       PasteSprites(pixels, pitch, width, la->pix, la->pix_y0, la->pix_y1, ov,
-                   la->shadow_on && la->pix_w == width && la->pix_h == height ? la->shadow : NULL);
+                   la->shadow_on && la->pix_w == fw && la->pix_h == fh ? la->shadow : NULL);
   }
 }
 
@@ -4848,13 +5107,8 @@ static void DrawArrows(uint8 *pixels, int pitch, int width, int height, int cam_
 // Tutto quello che il mondo persistente aggiunge al fotogramma
 static void DrawPersistent(uint8 *pixels, int pitch, int width, int height, int cam_x, int cam_y,
                            const OverlayCtx *ov) {
-  if (!PersistOn()) {
-    DrawGuests(pixels, pitch, width, height, ov);  // pezzi oltre il bordo (HdWorld_BeforeRender)
-    return;
-  }
-  DrawLive(pixels, pitch, width, height, ov);
+  DrawLive(pixels, pitch, width, height, cam_x, cam_y, ov);
   DrawGuests(pixels, pitch, width, height, ov);
-  DrawFrozenEnemies(pixels, pitch, width, height, cam_x, cam_y);
   DrawArrows(pixels, pitch, width, height, cam_x, cam_y);
 }
 
@@ -4927,6 +5181,91 @@ static void DrawNeighborCanopy(uint8 *pixels, int pitch, int width, int height, 
   }
 }
 
+// The scenery of one area in the picture: rows begin..end-1 from y0
+typedef struct ImageJob {
+  uint8 *pixels;
+  int pitch, cam_x, cam_y;
+  int x0, y0, x1;              // part of the picture
+  int in_x0, in_y0, in_x1, in_y1;  // drawn by the PPU (picture coordinates)
+  int fx0, fy0, fx1, fy1;      // the game's frame: HUD and sprites can be there
+  const AreaImage *img;        // NULL: not made yet
+  uint32 outside;
+  const OverlayCtx *ov;
+  bool plain;                  // colours as in the image
+} ImageJob;
+
+static void ImageSpan(const ImageJob *j, uint32 *row, int y, int x0, int x1, bool check) {
+  const AreaImage *img = j->img;
+  if (!img) {
+    for (int x = x0; x < x1; x++)
+      if (!check || !OverScenery(row[x]))
+        row[x] = OverlayBlend(j->ov, Dim(j->outside), x, y);
+    return;
+  }
+  // the last rows of an area, hidden in the game, repeat the last one shown
+  int iy = IntMin(j->cam_y + y - img->y, img->size - kHiddenRows - 1), ix = j->cam_x - img->x;
+  const uint32 *src = img->pix + iy * img->size + ix;
+  const uint8 *idx = img->idx ? img->idx + iy * img->size + ix : NULL;
+  if (j->plain && !check) {
+    for (int x = x0; x < x1; x++)
+      row[x] = src[x] & 0x7fffffff;
+    return;
+  }
+  for (int x = x0; x < x1; x++)
+    if (!check || !OverScenery(row[x]))
+      row[x] = OverlayBlend(j->ov, ImageColor(src[x] & 0x7fffffff, idx ? idx[x] : 0), x, y);
+}
+
+static void ImageRows(void *ctx, int part, int begin, int end) {
+  const ImageJob *j = (const ImageJob *)ctx;
+  for (int y = j->y0 + begin; y < j->y0 + end; y++) {
+    uint32 *row = (uint32 *)(j->pixels + y * j->pitch);
+    // the row is cut at the frame and at what the PPU has drawn
+    bool frame = y >= j->fy0 && y < j->fy1, in = y >= j->in_y0 && y < j->in_y1;
+    int cut[6] = { j->x0, frame ? j->fx0 : j->x1, frame && in ? j->in_x0 : j->x1,
+                   frame && in ? j->in_x1 : j->x1, frame ? j->fx1 : j->x1, j->x1 };
+    for (int i = 1; i < 6; i++)
+      cut[i] = IntMax(IntMin(cut[i], j->x1), cut[i - 1]);
+    // (an empty part drawn by the PPU: all of the frame comes from the image)
+    if (frame && !(in && j->in_x0 < j->in_x1))
+      cut[2] = cut[3] = cut[4] = IntMax(IntMin(j->fx1, j->x1), cut[1]);
+    if (cut[1] > cut[0]) ImageSpan(j, row, y, cut[0], cut[1], false);
+    if (cut[2] > cut[1]) ImageSpan(j, row, y, cut[1], cut[2], true);
+    if (cut[4] > cut[3]) ImageSpan(j, row, y, cut[3], cut[4], true);
+    if (cut[5] > cut[4]) ImageSpan(j, row, y, cut[4], cut[5], false);
+  }
+}
+
+static void DrawImages(uint8 *pixels, int pitch, int width, int height, int cam_x, int cam_y,
+                       const OverlayCtx *ov, uint32 outside) {
+  int x0, y0, x1, y1, fx, fy, fw, fh;
+  DrawnByPpu(width, &x0, &y0, &x1, &y1);
+  HdZoom_Frame(&fx, &fy, &fw, &fh);
+  if (!HdZoom_Big())
+    fw = width, fh = height;
+  ImageJob j = { pixels, pitch, cam_x, cam_y, 0, 0, 0, x0 - cam_x, y0 - cam_y, x1 - cam_x, y1 - cam_y,
+                 fx, fy, fx + fw, fy + fh, NULL, outside, ov };
+  for (int sy = IntMax(cam_y, 0) >> 9; sy < 8 && sy * 512 < cam_y + height; sy++) {
+    for (int sx = IntMax(cam_x, 0) >> 9; sx < 8 && sx * 512 < cam_x + width; sx++) {
+      int head = HeadAt(sx * 512, sy * 512);
+      j.x0 = IntMax(sx * 512 - cam_x, 0), j.x1 = IntMin(sx * 512 + 512 - cam_x, width);
+      j.y0 = IntMax(sy * 512 - cam_y, 0);
+      // off the map nothing is drawn (the view stops before: HdWorld_ClampView)
+      int end = IntMin(IntMin(sy * 512 + 512, kWorldBottom) - cam_y, height);
+      if (j.in_x0 <= j.x0 && j.in_x1 >= j.x1 && j.in_y0 <= j.y0 && j.in_y1 >= end)
+        continue;  // all from the PPU
+      j.img = GetAreaImage(head);
+      if (j.img)
+        PrepareLiveColors(j.img);
+      j.plain = !ov->on && !ov->sky && !g_pal_map_on && g_bright >= 15 && (!j.img || !j.img->idx);
+      if (HdZoom_Big())
+        HdPar_For(ImageRows, &j, end - j.y0);
+      else
+        ImageRows(&j, 0, 0, end - j.y0);
+    }
+  }
+}
+
 void HdWorld_Composite(uint8 *pixels, int pitch, int width, int height) {
   g_renders_this_frame = 0;
   g_render_all = g_render_all_next;
@@ -4945,19 +5284,33 @@ void HdWorld_Composite(uint8 *pixels, int pitch, int width, int height) {
   PreparePaletteMap();
   // (mosaic: the whole background comes from the area images)
   bool mosaic = InMosaicTransition();
-  // aspetto dei nemici, anche quando la vista coincide con quella del gioco
-  if (HdFx_LiveOverworld() && PersistOn())
-    CaptureEnemies(pixels, pitch, width, height);
   int ext = (width - 256) / 2;
   int cam_x, cam_y;
   FrameCam(width, &cam_x, &cam_y);
   OverlayCtx ov;
   OverlayBegin(&ov, ext);
+  if (SkyFromImage())
+    ov.sky = false;
   int ax, ay, as, in_x0, in_x1;
   AreaRect(overworld_screen_index, &ax, &ay, &as);
-  LoadedColumns(ext, &in_x0, &in_x1);
-  g_bgq.cam_x = cam_x, g_bgq.cam_y = cam_y, g_bgq.in_x0 = in_x0, g_bgq.in_x1 = in_x1;
-  g_bgq.ax = ax, g_bgq.ay = ay, g_bgq.ay1 = ay + as - kHiddenRows;
+  g_bgq.cam_x = cam_x, g_bgq.cam_y = cam_y, g_bgq.ax = ax, g_bgq.ay = ay;
+  DrawnByPpu(width, &g_bgq.in_x0, &g_bgq.in_y0, &g_bgq.in_x1, &g_bgq.in_y1);
+  in_x0 = g_bgq.in_x0, in_x1 = g_bgq.in_x1;
+  if (HdZoom_Big()) {
+    // nothing yet around the game's frame (the images cover it, but for the
+    // squares of the game's mosaic and the very edge of the map)
+    int fx, fy, fw, fh;
+    HdZoom_Frame(&fx, &fy, &fw, &fh);
+    for (int y = 0; y < height; y++) {
+      uint32 *row = (uint32 *)(pixels + y * pitch);
+      if (!mosaic && y > 1 && y < height - 2)
+        continue;
+      bool in = y >= fy && y < fy + fh;
+      for (int x = 0; x < width; x++)
+        if (!in || x < fx || x >= fx + fw)
+          row[x] = 5u << 24;
+    }
+  }
   // Only when the whole view is inside the rows of the area the PPU has: with
   // extend_y the screen has 240 lines against the game's 224, and with the
   // game's camera less than 16 px from the bottom of the area the last lines
@@ -4974,28 +5327,21 @@ void HdWorld_Composite(uint8 *pixels, int pitch, int width, int height) {
   // vengono dall'immagine dell'area.
   // area vicina non ancora disegnata (al massimo un frame): colore di fondo
   uint32 outside = Bgr15ToPixel(HdFx_RealBg(main_palette_buffer, 0), ov.sky ? 3 : 5);
+  if (!mosaic)
+    DrawImages(pixels, pitch, width, height, cam_x, cam_y, &ov, outside);
   int last_head = -2;
   AreaImage *img = NULL;
   // Mosaico del gioco anche sulle immagini (blocchi allineati come nella PPU)
   int msz = mosaic && (ppu->mosaicEnabled & 3) && ppu->mosaicSize > 1 ? ppu->mosaicSize : 1;
-  for (int y = 0; y < height; y++) {
+  for (int y = 0; mosaic && y < height; y++) {
     uint32 *row = (uint32 *)(pixels + y * pitch);
     int wy = cam_y + y;
     if (msz > 1)
       wy = cam_y + (y + 1) - (y + 1) % msz - 1;
-    // the columns drawn by the PPU are skipped in one go
-    bool row_in = !mosaic && wy >= ay && wy < ay + as - kHiddenRows;
-    int skip0 = row_in ? IntMax(in_x0 - cam_x, 0) : width, skip1 = row_in ? IntMin(in_x1 - cam_x, width) : 0;
     for (int x = 0; x < width; x++) {
-      if (x >= skip0 && x < skip1) {
-        x = skip1 - 1;
-        continue;
-      }
       int wx = cam_x + x - (msz > 1 ? x % msz : 0);
       bool inside = wx >= in_x0 && wx < in_x1 && wy >= ay && wy < ay + as - kHiddenRows;
-      if (inside && !mosaic)
-        continue;
-      if (HdFx_IsHudOrSprite(row[x]))
+      if (OverScenery(row[x]))
         continue;  // HUD e sprite restano
       int head = HeadAt(wx, wy);
       if (head < 0)
@@ -5003,6 +5349,8 @@ void HdWorld_Composite(uint8 *pixels, int pitch, int width, int height) {
       if (head != last_head) {
         img = GetAreaImage(head);
         last_head = head;
+        if (img)
+          PrepareLiveColors(img);
       }
       if (!img) {
         if (!inside)
@@ -5013,7 +5361,8 @@ void HdWorld_Composite(uint8 *pixels, int pitch, int width, int height) {
       if (iy >= img->size - kHiddenRows)
         iy = img->size - kHiddenRows - 1;
       if ((unsigned)ix < (unsigned)img->size && (unsigned)iy < (unsigned)img->size) {
-        row[x] = OverlayBlend(&ov, Dim(img->pix[iy * img->size + ix] & 0x7fffffff), x, y);
+        int o = iy * img->size + ix;
+        row[x] = OverlayBlend(&ov, ImageColor(img->pix[o] & 0x7fffffff, img->idx ? img->idx[o] : 0), x, y);
       }
     }
   }
@@ -5062,7 +5411,7 @@ void HdWorld_LiveIO(SaveLoadFunc *func, void *ctx, bool load) {
     func(ctx, la->ppu, offsetof(Ppu, bgBuffers));
     func(ctx, la->ppu->vram, sizeof(Ppu) - offsetof(Ppu, vram));
     if (load)  // its sprites are drawn again at its next step
-      la->fresh = la->drawn = la->shadow_on = false;
+      la->fresh = la->drawn = la->shadow_on = la->pieces_on = false;
   }
 #undef F
 }
@@ -5070,4 +5419,11 @@ void HdWorld_LiveIO(SaveLoadFunc *func, void *ctx, bool load) {
 // A saved HD state that could not be loaded: no live copies
 void HdWorld_DropLive(void) {
   LiveDropAll();
+}
+
+// Rewind only (zelda_rtl.c Rewind_FrameIO): the running man gone, the isolated lake, the whirlpool
+void HdWorld_RewindFrameIO(SaveLoadFunc *func, void *ctx) {
+#define F(v) func(ctx, &v, sizeof(v));
+  F(g_runner_gone) F(g_n_runners_gone) F(g_lake_prev) F(g_lake_warp) F(g_from_whirlpool)
+#undef F
 }

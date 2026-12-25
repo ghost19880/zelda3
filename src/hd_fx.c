@@ -26,6 +26,8 @@
 #include "load_gfx.h"
 #include "player_oam.h"
 #include "player.h"
+#include "hd_par.h"
+#include "hd_zoom.h"
 
 static bool FloorCovers(int x, int y);
 static int SuperBombScale(uint8 fc);
@@ -1931,6 +1933,12 @@ bool HdFx_IsRainingInArea(int si) {
   return (si != 3 && si != 5 && si != 7) || overlay_index == 0x9f;
 }
 
+// FxRain, off as soon as the zoom makes the picture larger (as the HD water):
+// the game's own rain and lightning show instead
+bool HdFx_RainOn(void) {
+  return g_config.fx_rain && !HdZoom_Big();
+}
+
 // in the old world's area during the mirror and warp tiles, as the game's
 // rain layer (it comes with the new world)
 static bool IsRaining(int mod) {
@@ -1947,9 +1955,13 @@ enum { kLayerWater = 7 };
 
 // Aree in cui lo sfondo e' il cielo con il panorama sotto le nuvole: la
 // Montagna della Morte (chiara e oscura) e la Piramide
+bool HdFx_IsBackdropArea(int a) {
+  int sc = a & 0x3f;
+  return a >= 0 && a < 0x80 && (sc == 0x03 || sc == 0x05 || sc == 0x07 || a == 0x5b);
+}
+
 static bool IsBackdropScene(void) {
-  int a = BYTE(overworld_screen_index), sc = a & 0x3f;
-  return a < 0x80 && (sc == 0x03 || sc == 0x05 || sc == 0x07 || a == 0x5b);
+  return HdFx_IsBackdropArea(BYTE(overworld_screen_index));
 }
 
 // Montagna della Morte (chiara e oscura): le nuvole sotto i dirupi sono
@@ -2422,7 +2434,7 @@ void HdFx_RainBeforeRender(Ppu *ppu) {
   g_rain_num_chr = 0;
   g_rain_flat = false;
   int mod;
-  if (!g_config.fx_rain || BYTE(overlay_index) != 0x9f || !(ppu->screenEnabled[1] & 1) ||
+  if (!HdFx_RainOn() || BYTE(overlay_index) != 0x9f || !(ppu->screenEnabled[1] & 1) ||
       !HdFx_InGameplay(&mod) || !IsRaining(mod))
     return;
   const BgLayer *bg = &ppu->bgLayer[0];
@@ -3023,7 +3035,7 @@ void HdFx_AfterIce(uint8 *pixels, int pitch, int width, int height, int bias_x, 
   int cam_x = BG2HOFS_copy2 + bias_x, cam_y = BG2VOFS_copy2 + bias_y;
   int steps = g_after_ice_steps;
   DrawParticles(pixels, pitch, width, height, cam_x, cam_y, ext);
-  if (g_config.fx_rain && IsRaining(mod)) {
+  if (HdFx_RainOn() && IsRaining(mod)) {
     ApplyRain(pixels, pitch, width, height, cam_x, cam_y, ext, steps);
     StepLightning(steps);
   } else {
@@ -3053,7 +3065,8 @@ static uint32 g_fog_t;
 static int g_fog_shade[3], g_fog_mid[3], g_fog_light[3];
 
 // densita' calcolata ogni kFogCell pixel e poi interpolata
-enum { kFogCell = 4, kFogMaxW = 160, kFogMaxH = 72 };
+// (up to the largest picture of the zoom, hd_zoom.c)
+enum { kFogCell = 4, kFogMaxW = 560, kFogMaxH = 264 };
 static float g_fog_alpha[kFogMaxH][kFogMaxW];
 // quanto si schiariscono in piu' le nuvole chiare nel Bosco d'Ossa
 static const float kFogDarkWorldLight = 1.8f;
@@ -3175,57 +3188,26 @@ static float FogNoise(float x, float y, uint32 salt) {
   return ValueNoise((int)flx, (int)fly, x - flx, y - fly, salt);
 }
 
-void HdFx_Fog(uint8 *pixels, int pitch, int width, int height, int bias_x, int bias_y) {
-  Ppu *ppu = g_zenv.ppu;
-  int bri = ppu->forcedBlank ? 0 : ppu->brightness;
-  // Continuous world: a forest with the fog seen from the area next to it
-  // keeps its fog (with the same look), only over that area, so the
-  // different zone shows before the mosaic change
-  bool near = !g_fog_scene && HdWorld_Active() && !player_is_indoors && ppu->mode != 7;
-  if ((!g_fog_on && !near) || bri == 0)
-    return;
-  int ext = (width - 256) / 2;
-  float cam_x = (float)(BG2HOFS_copy2 + bias_x - ext), cam_y = (float)(BG2VOFS_copy2 + bias_y);
-  // the cells are fixed in the world (offset ox, oy on the screen): fixed on
-  // the screen, each pixel of scrolling moved every cell over the ground and
-  // the fog (and its edge seen from outside) shimmered at every step
-  int ox = (int)cam_x & (kFogCell - 1), oy = (int)cam_y & (kFogCell - 1);
-  int gw = width / kFogCell + 3, gh = height / kFogCell + 3;
-  if (gw > kFogMaxW) gw = kFogMaxW;
-  if (gh > kFogMaxH) gh = kFogMaxH;
-  // near: how much each cell lies in the forest (0-1, softened over ~24 px
-  // at the area border); screen row 0 is background row 1
-  static float near_w[kFogMaxH][kFogMaxW];
-  if (near) {
-    int wx0 = (int)cam_x, wy0 = (int)cam_y + 1;
-    bool any = false;
-    for (int y = 0; y <= height + 64 && !any; y += 64)
-      for (int x = 0; x <= width + 64 && !any; x += 64)
-        any = FogArea(HdWorld_AreaHeadAt(wx0 + IntMin(x, width), wy0 + IntMin(y, height)));
-    if (!any)
-      return;
-    for (int gy = 0; gy < gh; gy++)
-      for (int gx = 0; gx < gw; gx++) {
-        int n = 0;
-        for (int dy = -12; dy <= 12; dy += 12)
-          for (int dx = -12; dx <= 12; dx += 12)
-            n += FogArea(HdWorld_AreaHeadAt(wx0 + gx * kFogCell - ox + dx, wy0 + gy * kFogCell - oy + dy));
-        near_w[gy][gx] = n * (1.0f / 9);
-      }
-  }
-  // la nebbia si muove solo mentre si gioca (non nei menu)
-  int fog_steps = HdFx_GameSteps(&g_fog_last_frame);
-  if (main_module_index == 9 || main_module_index == 11)
-    g_fog_t += fog_steps;
-  float t = (float)g_fog_t;
-  // centro di Link sullo schermo
-  float lx = link_x_coord + 8 - cam_x, ly = link_y_coord + 12 - LinkOam_DrawnHeight() - cam_y;
-  // without the HD fog the forest seen from outside gets the game's main
-  // fog color only (flat, like most of its layer)
-  bool clouds = g_config.fx_fog;
-  for (int gy = 0; gy < gh; gy++) {
+static float near_w[kFogMaxH][kFogMaxW];  // how much each cell is in the forest
+
+typedef struct FogJob {
+  uint8 *pixels;
+  int pitch, width, gw, gh, ox, oy;
+  float cam_x, cam_y, t, lx, ly;
+  bool near, edged, clouds;  // edged: the fog stops at the edge of the forest,
+  float far_k;               // by how much (1 = none past it)
+  float mid[3], up[3], down[3];
+  uint8 math;
+} FogJob;
+
+static void FogCells(void *ctx, int part, int y0, int y1) {
+  const FogJob *j = (const FogJob *)ctx;
+  int gw = j->gw, ox = j->ox, oy = j->oy;
+  float cam_x = j->cam_x, cam_y = j->cam_y, t = j->t, lx = j->lx, ly = j->ly;
+  bool near = j->near, clouds = j->clouds;
+  for (int gy = y0; gy < y1; gy++) {
     for (int gx = 0; gx < gw; gx++) {
-      if (!clouds || (near && near_w[gy][gx] == 0)) {
+      if (!clouds || (j->edged && j->far_k >= 1 && near_w[gy][gx] == 0)) {
         g_fog_alpha[gy][gx] = 0;
         continue;
       }
@@ -3251,23 +3233,16 @@ void HdFx_Fog(uint8 *pixels, int pitch, int width, int height, int bias_x, int b
       g_fog_alpha[gy][gx] = d - e;
     }
   }
-  // colori della nebbia a 8 bit, con la luminosita' del gioco: densita' 0 =
-  // medio, verso 1 il chiaro, verso -1 lo scuro
-  // nel Bosco d'Ossa (Mondo delle Tenebre) il chiaro dello strato e' poco
-  // distante dal medio: le nuvole chiare si fanno un po' piu' evidenti
-  float mid[3], up[3], down[3];
-  float up_k = (overworld_screen_index & 0x40) ? kFogDarkWorldLight : 1.0f;
-  const int (*fc)[3] = g_near_fog[(overworld_screen_index & 0x40) != 0];
-  for (int c = 0; c < 3; c++) {
-    int sh = near ? fc[0][c] : g_fog_shade[c], md = near ? fc[1][c] : g_fog_mid[c];
-    int li = near ? fc[2][c] : g_fog_light[c];
-    mid[c] = md * 8.25f * bri / 15;
-    up[c] = (li * 8.25f * bri / 15 - mid[c]) * up_k;
-    down[c] = mid[c] - sh * 8.25f * bri / 15;
-  }
-  // layers summed with the fog: the game's own, or as its CGADSUB 0x72
-  uint8 math = near ? 0x32 : g_fog_saved_math;
-  for (int y = 0; y < height; y++) {
+}
+
+static void FogRows(void *ctx, int part, int y0, int y1) {
+  const FogJob *j = (const FogJob *)ctx;
+  uint8 *pixels = j->pixels;
+  int pitch = j->pitch, width = j->width, gw = j->gw, gh = j->gh, ox = j->ox, oy = j->oy;
+  const float *mid = j->mid, *up = j->up, *down = j->down;
+  bool edged = j->edged;
+  uint8 math = j->math;
+  for (int y = y0; y < y1; y++) {
     int gy = (y + oy) / kFogCell;
     if (gy + 1 >= gh)
       break;
@@ -3285,10 +3260,10 @@ void HdFx_Fog(uint8 *pixels, int pitch, int width, int height, int bias_x, int b
         continue;
       float fx = (float)(x + ox - gx * kFogCell) * (1.0f / kFogCell);
       float k = 1.0f;
-      if (near) {
+      if (edged) {
         const float *w0 = near_w[gy], *w1 = near_w[gy + 1];
         float wt = w0[gx] + (w0[gx + 1] - w0[gx]) * fx, wb = w1[gx] + (w1[gx + 1] - w1[gx]) * fx;
-        k = wt + (wb - wt) * fy;
+        k = 1 - j->far_k * (1 - (wt + (wb - wt) * fy));
         if (k <= 0)
           continue;
       }
@@ -3310,6 +3285,79 @@ void HdFx_Fog(uint8 *pixels, int pitch, int width, int height, int bias_x, int b
   }
 }
 
+void HdFx_Fog(uint8 *pixels, int pitch, int width, int height, int bias_x, int bias_y) {
+  Ppu *ppu = g_zenv.ppu;
+  int bri = ppu->forcedBlank ? 0 : ppu->brightness;
+  // Continuous world: a forest with the fog seen from the area next to it
+  // keeps its fog (with the same look), only over that area, so the
+  // different zone shows before the mosaic change
+  bool near = !g_fog_scene && HdWorld_Active() && !player_is_indoors && ppu->mode != 7;
+  if ((!g_fog_on && !near) || bri == 0)
+    return;
+  // Zoomed out (hd_zoom.c) the fog the game lays over the whole screen stays,
+  // little by little, over the forest too
+  float zoomed = g_fog_on && BYTE(overlay_index) == 0x9d ? HdZoom_Amount() : 0;
+  int ext = (width - 256) / 2;
+  float cam_x = (float)(BG2HOFS_copy2 + bias_x - ext), cam_y = (float)(BG2VOFS_copy2 + bias_y);
+  // the cells are fixed in the world (offset ox, oy on the screen): fixed on
+  // the screen, each pixel of scrolling moved every cell over the ground and
+  // the fog (and its edge seen from outside) shimmered at every step
+  int ox = (int)cam_x & (kFogCell - 1), oy = (int)cam_y & (kFogCell - 1);
+  int gw = width / kFogCell + 3, gh = height / kFogCell + 3;
+  if (gw > kFogMaxW) gw = kFogMaxW;
+  if (gh > kFogMaxH) gh = kFogMaxH;
+  // near_w: how much each cell lies in the forest (0-1, softened over ~24 px
+  // at the area border); screen row 0 is background row 1
+  if (near || zoomed > 0) {
+    int wx0 = (int)cam_x, wy0 = (int)cam_y + 1;
+    bool any = false;
+    for (int y = 0; y <= height + 64 && !any; y += 64)
+      for (int x = 0; x <= width + 64 && !any; x += 64)
+        any = FogArea(HdWorld_AreaHeadAt(wx0 + IntMin(x, width), wy0 + IntMin(y, height)));
+    if (!any && near)
+      return;
+    for (int gy = 0; gy < gh; gy++)
+      for (int gx = 0; gx < gw; gx++) {
+        int n = 0;
+        for (int dy = -12; dy <= 12; dy += 12)
+          for (int dx = -12; dx <= 12; dx += 12)
+            n += FogArea(HdWorld_AreaHeadAt(wx0 + gx * kFogCell - ox + dx, wy0 + gy * kFogCell - oy + dy));
+        near_w[gy][gx] = n * (1.0f / 9);
+      }
+  }
+  // la nebbia si muove solo mentre si gioca (non nei menu)
+  int fog_steps = HdFx_GameSteps(&g_fog_last_frame);
+  if (main_module_index == 9 || main_module_index == 11)
+    g_fog_t += fog_steps;
+  float t = (float)g_fog_t;
+  // centro di Link sullo schermo
+  float lx = link_x_coord + 8 - cam_x, ly = link_y_coord + 12 - LinkOam_DrawnHeight() - cam_y;
+  // without the HD fog the forest seen from outside gets the game's main
+  // fog color only (flat, like most of its layer)
+  bool clouds = g_config.fx_fog;
+  FogJob j = { pixels, pitch, width, gw, gh, ox, oy, cam_x, cam_y, t, lx, ly, near, near || zoomed > 0, clouds, near ? 1 : zoomed };
+  HdPar_For(FogCells, &j, gh);
+  // colori della nebbia a 8 bit, con la luminosita' del gioco: densita' 0 =
+  // medio, verso 1 il chiaro, verso -1 lo scuro
+  // nel Bosco d'Ossa (Mondo delle Tenebre) il chiaro dello strato e' poco
+  // distante dal medio: le nuvole chiare si fanno un po' piu' evidenti
+  float mid[3], up[3], down[3];
+  float up_k = (overworld_screen_index & 0x40) ? kFogDarkWorldLight : 1.0f;
+  const int (*fc)[3] = g_near_fog[(overworld_screen_index & 0x40) != 0];
+  for (int c = 0; c < 3; c++) {
+    int sh = near ? fc[0][c] : g_fog_shade[c], md = near ? fc[1][c] : g_fog_mid[c];
+    int li = near ? fc[2][c] : g_fog_light[c];
+    mid[c] = md * 8.25f * bri / 15;
+    up[c] = (li * 8.25f * bri / 15 - mid[c]) * up_k;
+    down[c] = mid[c] - sh * 8.25f * bri / 15;
+  }
+  // layers summed with the fog: the game's own, or as its CGADSUB 0x72
+  uint8 math = near ? 0x32 : g_fog_saved_math;
+  memcpy(j.mid, mid, sizeof(mid)), memcpy(j.up, up, sizeof(up)), memcpy(j.down, down, sizeof(down));
+  j.math = math;
+  HdPar_For(FogRows, &j, height);
+}
+
 // ---------------------------------------------------------------------------
 // Sfocatura del gioco dietro inventario, dialoghi, menu di salvataggio e menu
 // opzioni: il gioco sotto si sfoca e si scurisce con una breve dissolvenza,
@@ -3323,24 +3371,14 @@ bool Host_Paused();
 static int32 *g_blur_buf, *g_blur_tmp;
 static int g_blur_cap;
 
-// Media mobile di raggio r su una riga o colonna di n elementi (4 canali)
-// (r is always 3)
-static void BoxBlur1D(const int32 *src, int32 *dst, int n, int stride) {
-  enum { r = 3 };
-  int32 sum[4] = { 0 };
-  for (int i = -r; i <= r; i++) {
-    int k = i < 0 ? 0 : i >= n ? n - 1 : i;
-    for (int c = 0; c < 4; c++)
-      sum[c] += src[k * stride * 4 + c];
-  }
-  for (int i = 0; i < n; i++) {
-    for (int c = 0; c < 4; c++)
-      dst[i * stride * 4 + c] = sum[c];
-    int out = i - r < 0 ? 0 : i - r, in = i + r + 1 >= n ? n - 1 : i + r + 1;
-    for (int c = 0; c < 4; c++)
-      sum[c] += src[in * stride * 4 + c] - src[out * stride * 4 + c];
-  }
-}
+enum { kBlurRadius = 3 };
+
+// The steps of BlurRect, each one split among the threads (HdPar_For)
+typedef struct BlurJob {
+  const uint8 *pixels;  // the rectangle
+  int pitch, w, h, step, cw, ch;
+  bool all, last;
+} BlurJob;
 
 // A picture drawn bigger than the game (the world map with the HD Mode 7) is
 // blurred in cells of g_blur_step x g_blur_step pixels, the game's own pixels:
@@ -3354,6 +3392,79 @@ static inline const int32 *BlurRow(const int32 *acc, int y) {
   return acc + (y / g_blur_step) * g_blur_cells_w * 4;
 }
 #define BlurCol(x) g_blur_col[x]
+
+// Rows y0 to y1 - 1 of the cells. One pixel per cell, the middle one: after the
+// blur it is as good as the average of the cell, and step * step times less
+// reading
+static void BlurReadRows(void *ctx, int part, int y0, int y1) {
+  const BlurJob *j = (const BlurJob *)ctx;
+  for (int cy = y0; cy < y1; cy++) {
+    int y = IntMin(cy * j->step + j->step / 2, j->h - 1);
+    const uint32 *row = (const uint32 *)(j->pixels + y * j->pitch);
+    int32 *b = g_blur_buf + cy * j->cw * 4;
+    for (int cx = 0; cx < j->cw; cx++, b += 4) {
+      uint32 c = row[IntMin(cx * j->step + j->step / 2, j->w - 1)];
+      bool ui = !j->all && IsHud(c);
+      b[0] = ui ? 0 : (c >> 16) & 0xff;
+      b[1] = ui ? 0 : (c >> 8) & 0xff;
+      b[2] = ui ? 0 : c & 0xff;
+      b[3] = ui ? 0 : 1;
+    }
+  }
+}
+
+// Moving sum along the rows, from g_blur_buf to g_blur_tmp
+static void BlurAlongRows(void *ctx, int part, int y0, int y1) {
+  enum { r = kBlurRadius };
+  int n = ((const BlurJob *)ctx)->cw;
+  for (int y = y0; y < y1; y++) {
+    const int32 *src = g_blur_buf + y * n * 4;
+    int32 *dst = g_blur_tmp + y * n * 4;
+    int32 s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    for (int i = -r; i <= r; i++) {
+      const int32 *p = src + (i < 0 ? 0 : i >= n ? n - 1 : i) * 4;
+      s0 += p[0], s1 += p[1], s2 += p[2], s3 += p[3];
+    }
+    for (int i = 0; i < n; i++, dst += 4) {
+      dst[0] = s0, dst[1] = s1, dst[2] = s2, dst[3] = s3;
+      const int32 *out = src + (i < r ? 0 : i - r) * 4, *in = src + (i + r + 1 >= n ? n - 1 : i + r + 1) * 4;
+      s0 += in[0] - out[0], s1 += in[1] - out[1], s2 += in[2] - out[2], s3 += in[3] - out[3];
+    }
+  }
+}
+
+// Moving sum along the columns x0 to x1 - 1, from g_blur_tmp back to
+// g_blur_buf. It goes row by row (each row of sums comes from the one above
+// it): column by column every step was a jump of a whole row in memory
+static void BlurAlongCols(void *ctx, int part, int x0, int x1) {
+  enum { r = kBlurRadius };
+  const BlurJob *j = (const BlurJob *)ctx;
+  int n = j->ch, stride = j->cw * 4, w = (x1 - x0) * 4;
+  const int32 *src = g_blur_tmp + x0 * 4;
+  int32 *dst = g_blur_buf + x0 * 4;
+  memset(dst, 0, w * sizeof(int32));
+  for (int i = -r; i <= r; i++) {
+    const int32 *p = src + (i < 0 ? 0 : i >= n ? n - 1 : i) * stride;
+    for (int x = 0; x < w; x++)
+      dst[x] += p[x];
+  }
+  for (int y = 1; y < n; y++) {
+    int32 *d = dst + y * stride;
+    const int32 *up = d - stride;
+    const int32 *in = src + IntMin(y + r, n - 1) * stride, *out = src + IntMax(y - 1 - r, 0) * stride;
+    for (int x = 0; x < w; x++)
+      d[x] = up[x] + in[x] - out[x];
+  }
+  if (!j->last)
+    return;
+  // averages (how many = 1), once per cell instead of once per pixel
+  for (int y = 0; y < n; y++)
+    for (int32 *b = dst + y * stride, *e = b + w; b != e; b += 4)
+      if (b[3] > 1) {
+        float inv = 1.0f / b[3];
+        b[0] = (int32)(b[0] * inv), b[1] = (int32)(b[1] * inv), b[2] = (int32)(b[2] * inv), b[3] = 1;
+      }
+}
 
 // Average (r, g, b, 1 or 0 if none) of the w x h rectangle at x0, y0 with two
 // horizontal and vertical passes of radius 3 (almost a gaussian), the HUD
@@ -3380,33 +3491,13 @@ static const int32 *BlurRect(const uint8 *pixels, int pitch, int x0, int y0, int
   for (int x = 0; x < w; x++)
     g_blur_col[x] = x / step * 4;
   g_blur_step = step, g_blur_cells_w = cw;
-  // one pixel per cell, the middle one: after the blur it is as good as
-  // the average of the cell, and step * step times less reading
-  for (int cy = 0; cy < ch; cy++) {
-    int y = IntMin(cy * step + step / 2, h - 1);
-    const uint32 *row = (const uint32 *)(pixels + (y0 + y) * pitch) + x0;
-    int32 *b = g_blur_buf + cy * cw * 4;
-    for (int cx = 0; cx < cw; cx++, b += 4) {
-      uint32 c = row[IntMin(cx * step + step / 2, w - 1)];
-      bool ui = !all && IsHud(c);
-      b[0] = ui ? 0 : (c >> 16) & 0xff;
-      b[1] = ui ? 0 : (c >> 8) & 0xff;
-      b[2] = ui ? 0 : c & 0xff;
-      b[3] = ui ? 0 : 1;
-    }
-  }
+  BlurJob j = { pixels + y0 * pitch + x0 * 4, pitch, w, h, step, cw, ch, all, false };
+  HdPar_For(BlurReadRows, &j, ch);
   for (int pass = 0; pass < 2; pass++) {
-    for (int y = 0; y < ch; y++)
-      BoxBlur1D(g_blur_buf + y * cw * 4, g_blur_tmp + y * cw * 4, cw, 1);
-    for (int x = 0; x < cw; x++)
-      BoxBlur1D(g_blur_tmp + x * 4, g_blur_buf + x * 4, ch, cw);
+    j.last = pass == 1;
+    HdPar_For(BlurAlongRows, &j, ch);
+    HdPar_For(BlurAlongCols, &j, cw);
   }
-  // averages (how many = 1), once per cell instead of once per pixel
-  for (int32 *b = g_blur_buf, *e = b + cw * ch * 4; b != e; b += 4)
-    if (b[3] > 1) {
-      float inv = 1.0f / b[3];
-      b[0] = (int32)(b[0] * inv), b[1] = (int32)(b[1] * inv), b[2] = (int32)(b[2] * inv), b[3] = 1;
-    }
   return g_blur_buf;
 }
 
@@ -3476,6 +3567,7 @@ void HdFx_DialogGlass(uint8 *pixels, int pitch, int width, int height) {
   }
 }
 
+static uint8 g_blur_frame;   // game frame of the last draw (HdFx_MenuBlur)
 static float g_blur_amount;  // 0 = niente sfocatura, 1 = piena
 
 // Blur in progress: the shader is not applied while there is some
@@ -3502,11 +3594,38 @@ float HdFx_GameBlur(void) {
   return g_blur_applied;
 }
 
+// The blurred picture mixed into the rows of the frame: hud_a and game_a (of
+// 256) of it over the interface and over the game, then keep of 256
+typedef struct BlurMixJob {
+  uint8 *pixels;
+  const int32 *acc;
+  int pitch, width, hud_a, game_a, keep;
+} BlurMixJob;
+
+static void BlurMixRows(void *ctx, int part, int y0, int y1) {
+  const BlurMixJob *j = (const BlurMixJob *)ctx;
+  for (int y = y0; y < y1; y++) {
+    uint32 *row = (uint32 *)(j->pixels + y * j->pitch);
+    const int32 *brow = BlurRow(j->acc, y);
+    for (int x = 0; x < j->width; x++) {
+      const int32 *b = brow + BlurCol(x);
+      uint32 c = row[x];
+      int a = IsHud(c) ? j->hud_a : j->game_a, k = 256 - a;
+      if (a <= 0 || b[3] == 0)
+        continue;
+      int r = ((((c >> 16) & 0xff) * k + b[0] * a) >> 8) * j->keep >> 8;
+      int g = ((((c >> 8) & 0xff) * k + b[1] * a) >> 8) * j->keep >> 8;
+      int bl = (((c & 0xff) * k + b[2] * a) >> 8) * j->keep >> 8;
+      row[x] = (c & 0xff000000) | HdFx_ClampByte(r) << 16 | HdFx_ClampByte(g) << 8 | HdFx_ClampByte(bl);
+    }
+  }
+}
+
 void HdFx_MenuBlur(uint8 *pixels, int pitch, int width, int height) {
   g_blur_applied = 0, g_blur_dark = 1.0f;
   HdFx_DialogGlass(pixels, pitch, width, height);
   float amount = g_blur_amount;
-  static uint8 last_frame;
+  int steps = HdFx_GameSteps(&g_blur_frame);  // (turbo: several game frames)
   int mod = main_module_index, sub = submodule_index;
   // inventario (1), menu di salvataggio (11) e menu opzioni; non i dialoghi
   bool want = g_config.fx_menu_blur &&
@@ -3520,38 +3639,26 @@ void HdFx_MenuBlur(uint8 *pixels, int pitch, int width, int height) {
   // con il menu opzioni aperto il gioco e' fermo: la dissolvenza va avanti
   // comunque, un passo per ogni disegno; also during the pause, where the
   // main loop keeps drawing while the blur fades out
-  if (last_frame != frame_counter || HdMenu_IsOpen() || Host_Paused()) {
-    last_frame = frame_counter;
-    float step = want ? 1.0f / 8 : -1.0f / 8;
+  if (HdMenu_IsOpen() || Host_Paused())
+    steps = 1;
+  if (steps) {
+    float step = (want ? 1.0f / 8 : -1.0f / 8) * steps;
     amount = amount + step > 1 ? 1 : amount + step < 0 ? 0 : amount + step;
     g_blur_amount = amount;
   }
   if (amount <= 0)
     return;
   // due passate orizzontali e verticali di raggio 3: quasi una gaussiana.
-  // Under the options menu the interface is blurred too (HdMenu_Draw,
+  // Under the options menu the interface is blurred too (HdMenu_DrawUnder,
   // HdFx_BlurAll), the game only once
   const int32 *acc = BlurRect(pixels, pitch, 0, 0, width, height, false);
   if (!acc)
     return;
-  // during the dimmed pause the darkening is the pause one (HdMenu_Draw)
+  // during the dimmed pause the darkening is the pause one (HdMenu_DrawUnder)
   float dark = Host_PauseDimmed() ? 1.0f : 1.0f - 0.30f * amount;
   g_blur_applied = amount, g_blur_dark = dark;
-  int ai = (int)(amount * 256), ki = 256 - ai, di = (int)(dark * 256);
-  for (int y = 0; y < height; y++) {
-    uint32 *row = (uint32 *)(pixels + y * pitch);
-    const int32 *brow = BlurRow(acc, y);
-    for (int x = 0; x < width; x++) {
-      const int32 *b = brow + BlurCol(x);
-      uint32 c = row[x];
-      if (IsHud(c) || b[3] == 0)
-        continue;
-      int r = ((((c >> 16) & 0xff) * ki + b[0] * ai) >> 8) * di >> 8;
-      int g = ((((c >> 8) & 0xff) * ki + b[1] * ai) >> 8) * di >> 8;
-      int bl = (((c & 0xff) * ki + b[2] * ai) >> 8) * di >> 8;
-      row[x] = (c & 0xff000000) | HdFx_ClampByte(r) << 16 | HdFx_ClampByte(g) << 8 | HdFx_ClampByte(bl);
-    }
-  }
+  BlurMixJob j = { pixels, acc, pitch, width, 0, (int)(amount * 256), (int)(dark * 256) };
+  HdPar_For(BlurMixRows, &j, height);
 }
 
 void HdFx_BlurAll(uint8 *pixels, int pitch, int width, int height, float amount) {
@@ -3563,21 +3670,8 @@ void HdFx_BlurAll(uint8 *pixels, int pitch, int width, int height, float amount)
   const int32 *acc = BlurRect(pixels, pitch, 0, 0, width, height, true);
   if (!acc)
     return;
-  for (int y = 0; y < height; y++) {
-    uint32 *row = (uint32 *)(pixels + y * pitch);
-    const int32 *brow = BlurRow(acc, y);
-    for (int x = 0; x < width; x++) {
-      const int32 *b = brow + BlurCol(x);
-      uint32 c = row[x];
-      int a = IsHud(c) ? hud_ai : game_ai;
-      if (a <= 0 || b[3] == 0)
-        continue;
-      int r = (((c >> 16) & 0xff) * (256 - a) + b[0] * a) >> 8;
-      int g = (((c >> 8) & 0xff) * (256 - a) + b[1] * a) >> 8;
-      int bl = ((c & 0xff) * (256 - a) + b[2] * a) >> 8;
-      row[x] = (c & 0xff000000) | HdFx_ClampByte(r) << 16 | HdFx_ClampByte(g) << 8 | HdFx_ClampByte(bl);
-    }
-  }
+  BlurMixJob j = { pixels, acc, pitch, width, hud_ai, game_ai, 256 };
+  HdPar_For(BlurMixRows, &j, height);
 }
 
 // ---------------------------------------------------------------------------
@@ -3931,8 +4025,34 @@ void HdFx_VeilApply(uint8 *pixels, int pitch) {
 // own value (MirrorWarp): there the PPU draws the real colors.
 static int g_white_floor;  // 0-255
 
+enum { kNaturalDark = 40 };  // anything this dark on screen: a normal scene
+
+typedef struct DarkestJob {
+  const uint8 *pixels;
+  int pitch, x0, x1, lo[kHdParMaxParts];
+  volatile bool found;  // one as dark as kNaturalDark: enough for all the parts
+} DarkestJob;
+
+static void DarkestRows(void *ctx, int part, int y0, int y1) {
+  DarkestJob *j = (DarkestJob *)ctx;
+  int lo = j->lo[part];
+  for (int y = y0; y < y1 && !j->found; y++) {
+    const uint32 *row = (const uint32 *)(j->pixels + y * j->pitch);
+    for (int x = j->x0; x < j->x1; x++) {
+      uint32 c = row[x];
+      if (HdFx_IsHudOrSprite(c))
+        continue;
+      int m = IntMin(IntMin(c >> 16 & 255, c >> 8 & 255), c & 255);
+      if (m < lo && (lo = m) <= kNaturalDark) {
+        j->found = true;
+        break;
+      }
+    }
+  }
+  j->lo[part] = lo;
+}
+
 void HdFx_MeasureWhite(const uint8 *pixels, int pitch, int width, int height) {
-  enum { kNaturalDark = 40 };  // anything this dark on screen: a normal scene
   // only the part the PPU draws (as ClearHiddenBands in zelda_rtl.c): the
   // bands the game leaves empty (4:3 scenes such as the Triforce room) are
   // black and are not scenery
@@ -3943,18 +4063,13 @@ void HdFx_MeasureWhite(const uint8 *pixels, int pitch, int width, int height) {
     x0 = IntMax(ext - ppu->extraLeftCur, 0), x1 = IntMin(ext + 256 + ppu->extraRightCur, width);
     y1 = IntMin(224 + ppu->extraBottomCur, height);
   }
+  DarkestJob j = { pixels, pitch, x0, x1 };
+  for (int p = 0; p < kHdParMaxParts; p++)
+    j.lo[p] = 256;
+  HdPar_For(DarkestRows, &j, y1);
   int lo = 256;
-  for (int y = 0; y < y1 && lo > kNaturalDark; y++) {
-    const uint32 *row = (const uint32 *)(pixels + y * pitch);
-    for (int x = x0; x < x1; x++) {
-      uint32 c = row[x];
-      if (HdFx_IsHudOrSprite(c))
-        continue;
-      int m = IntMin(IntMin(c >> 16 & 255, c >> 8 & 255), c & 255);
-      if (m < lo && (lo = m) <= kNaturalDark)
-        break;
-    }
-  }
+  for (int p = 0; p < kHdParMaxParts; p++)
+    lo = IntMin(lo, j.lo[p]);
   if (lo > 255)
     lo = 0;  // no scenery on screen
   // bright but normal scenes (darkest pixel 0.1 outdoors) keep their effects
@@ -4872,8 +4987,11 @@ void HdFx_SpriteShadows(uint8 *pixels, int pitch, int width, int height) {
     feet[i] = -1;
   for (int y = 0; y < height; y++) {
     const uint8 *src = g_shadow_src + y * width;
+    static const uint8 kNone[64];
     for (int x = 0; x < width; x++)
-      if (src[x]) {
+      if (!(x & 63) && x + 64 <= width && !memcmp(src + x, kNone, 64)) {
+        x += 63;
+      } else if (src[x]) {
         if (x < sx0) sx0 = x;
         if (x >= sx1) sx1 = x + 1;
         if (y < sy0) sy0 = y;
@@ -4974,35 +5092,39 @@ void HdFx_SpriteShadows(uint8 *pixels, int pitch, int width, int height) {
 }
 
 // ---------------------------------------------------------------------------
-// Fondali: nelle aree della Montagna della Morte e della Piramide lo sfondo
-// (layer 5) e' il cielo con le nuvole, e lo shader lo deve lasciare com'e'.
-// Altrove lo sfondo e' spesso il prato fra le caselle e va dipinto: per questo
-// si marca come 3 (layer non usato all'aperto) solo in queste aree.
-// Anche qui pero' fra le caselle del terreno (attorno alle chiome degli
-// alberi) lo sfondo si vede a strisce sottili: quelle sono prato e vanno
-// dipinte, altrimenti ombre e nuvole dello shader le saltano e si vedono i
-// quadretti. Cielo = sfondo entro kSkyReach pixel da un punto che ha attorno
-// (quadrato di lato 2 * kSkyCore + 1) quasi solo sfondo.
-enum { kSkyCore = 8, kSkyReach = 10 };
+// Sky or ground. On Death Mountain and at the Pyramid the background (where the
+// terrain is transparent) is the sky with the clouds, which the shader must
+// leave as it is: layer 3 (not used outdoors) instead of 5. But it also shows
+// in thin strips around the crowns of the trees, and there it is ground: not
+// painted, the shadows and the clouds of the shader skip it and leave squares.
+// Sky is the background within kSkyReach pixels of an empty 8x8 cell. The rule
+// looks at the map, not at the picture, so it is the same in Link's area, in
+// the images of the areas around (hd_world.c, all their background is 3) and
+// at the edge of the screen, where only a piece of the cells is in view
+enum { kSkyReach = 10 };
 
-// Somme del quadrato attorno a ogni pixel, dalla tabella delle somme s
-// (larghezza w + 1)
-static int BoxSum(const int *s, int w, int h, int x, int y, int r) {
-  int x0 = x - r < 0 ? 0 : x - r, x1 = x + r + 1 > w ? w : x + r + 1;
-  int y0 = y - r < 0 ? 0 : y - r, y1 = y + r + 1 > h ? h : y + r + 1;
-  return s[y1 * (w + 1) + x1] - s[y0 * (w + 1) + x1] - s[y1 * (w + 1) + x0] + s[y0 * (w + 1) + x0];
+static bool IsEmptyCell(int wx, int wy) {
+  bool inside = HdWorld_InsideCurrentArea(wx, wy);
+  if (HdWorld_Active() && (!inside || HdWorld_BackgroundFromImages() || HdWorld_WarpShowsOldWorld()))
+    return HdWorld_IsEmptyCell(wx, wy);
+  if (!inside)
+    return false;
+  Ppu *ppu = g_zenv.ppu;
+  uint16 e = Overworld_GetMap8AtLocation((uint16)wx >> 3, (uint16)wy);
+  const uint16 *t = &ppu->vram[(ppu->bgLayer[1].tileAdr + (e & 0x3ff) * 16) & 0x7fff];
+  for (int i = 0; i < 16; i++)
+    if (t[i])
+      return false;
+  return true;
 }
 
-static void Integral(int *s, int w, int h, const uint8 *m) {
-  memset(s, 0, (w + 1) * sizeof(int));
-  for (int y = 0; y < h; y++) {
-    int acc = 0;
-    s[(y + 1) * (w + 1)] = 0;
-    for (int x = 0; x < w; x++) {
-      acc += m[y * w + x];
-      s[(y + 1) * (w + 1) + x + 1] = s[y * (w + 1) + x + 1] + acc;
-    }
-  }
+static bool IsBackdropCell(int wx, int wy) {
+  return HdFx_IsBackdropArea(HdWorld_Active() ? HdWorld_AreaHeadAt(wx, wy) : BYTE(overworld_screen_index));
+}
+
+// Pixels from the pixel p (0-7) of a cell to the cell d cells away
+static inline int CellDistance(int p, int d) {
+  return d > 0 ? d * 8 - p : d < 0 ? p - d * 8 - 7 : 0;
 }
 
 void HdFx_MarkBackdrop(uint8 *pixels, int pitch, int width, int height, int bias_x, int bias_y) {
@@ -5013,68 +5135,57 @@ void HdFx_MarkBackdrop(uint8 *pixels, int pitch, int width, int height, int bias
   bool live = HdFx_InGameplay(&mod);
   if (!live && AgahnimWaveOutdoors())
     live = true, mod = 9;
-  if (!live || mod != 9 || !IsBackdropScene())
+  if (!live || mod != 9 || overworld_screen_index >= 0x80)
     return;
-  // World-anchored 8x8 tiles whose visible part has no terrain (only
-  // backdrop, HUD or sprites) are sky too: the square test alone failed on a
-  // thin strip of sky at the screen edge, so while scrolling the sky turned
-  // painted pixel by pixel (top corners at the Pyramid)
-  int ext = (width - 256) / 2;
   // (screen row 0 is background row 1, as in HdWorld_Composite)
-  BgLayer *bg2 = &g_zenv.ppu->bgLayer[1];
-  int cam_x = bg2->hScroll + bias_x - ext, cam_y = bg2->vScroll + bias_y + 1;
-  static uint8 *mask, *core;
-  static int *sum, cap;
-  if (cap < width * height) {
-    free(mask), free(core), free(sum);
-    mask = malloc(width * height), core = malloc(width * height);
-    sum = malloc((width + 1) * (height + 1) * sizeof(int));
-    cap = mask && core && sum ? width * height : 0;
-    if (!cap)
+  int cam_x = (int16)BG2HOFS_copy + bias_x - (width - 256) / 2, cam_y = (int16)BG2VOFS_copy + bias_y + 1;
+  int cx0 = cam_x >> 3, cx1 = (cam_x + width - 1) >> 3;
+  int cy0 = cam_y >> 3, cy1 = (cam_y + height - 1) >> 3;
+  // the cells in view and two more around: 0 not looked up yet, 1 terrain, 2 empty
+  static uint8 *cells;
+  static int cap;
+  int cw = cx1 - cx0 + 5, n = cw * (cy1 - cy0 + 5);
+  if (n > cap) {
+    free(cells);
+    cells = malloc(n);
+    cap = cells ? n : 0;
+    if (!cells)
       return;
   }
-  for (int y = 0; y < height; y++) {
-    const uint32 *row = (const uint32 *)(pixels + y * pitch);
-    for (int x = 0; x < width; x++)
-      mask[y * width + x] = (row[x] >> 24) == 5;
-  }
-  int side = 2 * kSkyCore + 1;
-  Integral(sum, width, height, mask);
-  for (int y = 0; y < height; y++)
-    for (int x = 0; x < width; x++)
-      core[y * width + x] = mask[y * width + x] && BoxSum(sum, width, height, x, y, kSkyCore) * 10 >= side * side * 9;
-  int cx0 = cam_x & ~7, cy0 = cam_y & ~7;
-  for (int wy = cy0; wy < cam_y + height; wy += 8) {
-    for (int wx = cx0; wx < cam_x + width; wx += 8) {
-      int x0 = wx - cam_x, y0 = wy - cam_y, x1 = x0 + 8, y1 = y0 + 8;
-      x0 = x0 < 0 ? 0 : x0, y0 = y0 < 0 ? 0 : y0;
-      x1 = x1 > width ? width : x1, y1 = y1 > height ? height : y1;
-      bool terrain = false, any = false;
-      for (int y = y0; y < y1 && !terrain; y++) {
-        const uint32 *row = (const uint32 *)(pixels + y * pitch);
-        for (int x = x0; x < x1; x++) {
-          int l = row[x] >> 24 & 7;
-          if (l == 5 || l == 3)
-            any = true;
-          else if (l != 2 && l != 4 && l != 6) {
-            terrain = true;
-            break;
+  memset(cells, 0, n);
+  for (int cy = cy0; cy <= cy1; cy++) {
+    for (int cx = cx0; cx <= cx1; cx++) {
+      if (!IsBackdropCell(cx * 8, cy * 8))
+        continue;
+      int sx = cx * 8 - cam_x, sy = cy * 8 - cam_y;
+      int near_n = -1;  // empty cells around, looked up at the first background pixel
+      int8 near_x[25], near_y[25];
+      for (int y = IntMax(sy, 0); y < IntMin(sy + 8, height); y++) {
+        uint32 *row = (uint32 *)(pixels + y * pitch);
+        for (int x = IntMax(sx, 0); x < IntMin(sx + 8, width); x++) {
+          uint32 l = row[x] >> 24;
+          if (l != 5 && l != 3)
+            continue;
+          if (near_n < 0) {
+            near_n = 0;
+            for (int dy = -2; dy <= 2; dy++) {
+              for (int dx = -2; dx <= 2; dx++) {
+                uint8 *c = &cells[(cy - cy0 + 2 + dy) * cw + (cx - cx0 + 2 + dx)];
+                int wx = (cx + dx) * 8, wy = (cy + dy) * 8;
+                if (!*c)
+                  *c = IsBackdropCell(wx, wy) && IsEmptyCell(wx, wy) ? 2 : 1;
+                if (*c == 2)
+                  near_x[near_n] = dx, near_y[near_n++] = dy;
+              }
+            }
           }
+          bool sky = false;
+          for (int i = 0; i < near_n && !sky; i++)
+            sky = CellDistance(x - sx, near_x[i]) <= kSkyReach && CellDistance(y - sy, near_y[i]) <= kSkyReach;
+          row[x] = (row[x] & 0x00ffffff) | (sky ? 3u : 5u) << 24;
         }
       }
-      if (terrain || !any)
-        continue;
-      for (int y = y0; y < y1; y++)
-        for (int x = x0; x < x1; x++)
-          core[y * width + x] |= mask[y * width + x];
     }
-  }
-  Integral(sum, width, height, core);
-  for (int y = 0; y < height; y++) {
-    uint32 *row = (uint32 *)(pixels + y * pitch);
-    for (int x = 0; x < width; x++)
-      if (mask[y * width + x] && BoxSum(sum, width, height, x, y, kSkyReach))
-        row[x] = (row[x] & 0x00ffffff) | 3u << 24;
   }
 }
 
@@ -5154,4 +5265,20 @@ void HdFx_DarkPaletteFilterCheck(void) {
     g_dark_faded = false;
     DarkSetFadedColors(31);
   }
+}
+
+// Rewind only (zelda_rtl.c Rewind_FrameIO): the clocks of the sprites, the warp door, the fade
+// to a dark room
+void HdFx_RewindFrameIO(SaveLoadFunc *func, void *ctx) {
+#define F(v) func(ctx, &v, sizeof(v));
+  F(g_sprite_clock) F(g_sprite_moving)
+  F(g_warp_room) F(g_warp_dx) F(g_warp_dy) F(g_dark_faded)
+#undef F
+}
+
+// Rewind only (zelda_rtl.c Rewind_DrawIO): BG1 moving by itself, the blur of the menus
+void HdFx_RewindDrawIO(SaveLoadFunc *func, void *ctx) {
+#define F(v) func(ctx, &v, sizeof(v));
+  F(g_bg1_dx) F(g_bg1_dy) F(g_bg1_room) F(g_bg1_moves) F(g_blur_frame)
+#undef F
 }

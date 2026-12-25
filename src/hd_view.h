@@ -28,20 +28,30 @@ void HdView_RoomRecover(void);
 // game; the same calls save and load
 void HdView_RewindIO(SaveLoadFunc *func, void *ctx);
 
-// Around HdMenu_Draw (main.c). Begin turns pixels into the picture of the
+// Around HdMenu_DrawUnder and HdMenu_Draw (main.c). Begin turns pixels into the picture of the
 // window (the shown part enlarged, BG3 over it), where HUD and menus are then
 // drawn; End takes from it what they drew (HdView_Ui) and puts the game's
 // frame back in pixels
-void HdView_BeginUi(uint8 *pixels, int pitch);
+// Zoomed out (hd_zoom.c) the frame is larger than the interface, which gets a
+// picture of its own: Begin changes pixels and pitch to it
+void HdView_BeginUi(uint8 **pixels, int *pitch);
 void HdView_EndUi(uint8 *pixels, int pitch);
+// Options menu open over the game stopped (main.c StillPicture): the pictures
+// of the interface as HdMenu_DrawUnder left them are kept, and given back in
+// place of Begin and what follows it
+void HdView_KeepUi(void);
+void HdView_ResumeUi(uint8 **pixels, int *pitch);
 // Between Begin and End: the game's frame and the enlarged picture without
 // the interface, which get the darkening and blur of the game too
 uint8 *HdView_Scene(int *pitch);
+void HdView_SceneSize(int *w, int *h);
 uint8 *HdView_Base(int *pitch);
+// The same for the HUD when it is a picture of its own (HdView_Hud): keep of 256
+void HdView_DimHud(int keep);
 
-// Between Begin and End: the n x n pixels at x, y are of the interface, also
+// Between Begin and End: the w x h pixels at x, y are of the interface, also
 // where they have the colour of the picture under them
-void HdView_Cover(int x, int y, int n);
+void HdView_Cover(int x, int y, int w, int h);
 // Between Begin and End: a menu that comes and goes is drawn with this
 // opacity (0-1): the game goes on showing through it, with the shader
 void HdView_UiFade(float opacity);
@@ -52,6 +62,9 @@ void HdView_Rect(int *x, int *y, int *w, int *h);
 const uint32 *HdView_Crop(const uint8 *pixels, int pitch);
 // What HUD and menus drew, premultiplied, as large as the frame
 const uint32 *HdView_Ui(void);
+// Zoomed out with the GBA view: the HUD, premultiplied, *w x *h pixels for the
+// whole window (under HdView_Ui); NULL when it is in the frame or in the ui
+const uint32 *HdView_Hud(int *w, int *h);
 // The window's picture with everything drawn (for the sharp text)
 const uint32 *HdView_Frame(void);
 

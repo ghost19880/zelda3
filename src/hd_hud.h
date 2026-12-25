@@ -65,4 +65,9 @@ int HdText_GameCode(int m);
 // Disegna il dialogo nel frame (come HdHud_Draw)
 void HdText_Draw(uint8 *pixels, int pitch, int width, int height, int scale);
 
+#include "snes/saveload.h"
+// Rewind only (zelda_rtl.c): per game frame and per draw
+void HdHud_RewindIO(SaveLoadFunc *func, void *ctx);
+void HdHud_RewindDrawIO(SaveLoadFunc *func, void *ctx);
+
 #endif  // ZELDA3_HD_HUD_H_

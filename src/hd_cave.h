@@ -42,4 +42,9 @@ uint16 HdCave_DarkColor(uint16 rock);
 void HdCave_ColorBeforeLines(struct Ppu *ppu);
 void HdCave_ColorAfterLines(struct Ppu *ppu);
 
+#include "snes/saveload.h"
+// Rewind only (zelda_rtl.c): per game frame and per draw
+void HdCave_RewindIO(SaveLoadFunc *func, void *ctx);
+void HdCave_RewindDrawIO(SaveLoadFunc *func, void *ctx);
+
 #endif  // ZELDA3_HD_CAVE_H_

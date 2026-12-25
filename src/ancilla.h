@@ -307,3 +307,7 @@ int DashTremor_TwiddleOffset(int k);
 void Ancilla_TerminateIfOffscreen(int j);
 bool Bomb_CheckUndersideSpriteStatus(int k, Point16U *out_pt, uint8 *out_r10);
 void Sprite_CreateDeflectedArrow(int k);
+
+// Rewind only (zelda_rtl.c Rewind_FrameIO): the boomerang waiting in mid-air
+void Ancilla_RewindIO(SaveLoadFunc *func, void *ctx);
+

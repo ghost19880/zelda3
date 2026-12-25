@@ -37,7 +37,7 @@ void Host_ApplyScreenOptions(void);
 // Another GLSL shader at once (NULL = none), with OpenGL only
 void Host_SetShader(const char *path);
 void Host_ClearInputs();
-// game paused with the dimmed pause (HdMenu_Draw darkens the game, HUD and texts)
+// game paused with the dimmed pause (HdMenu_DrawUnder darkens the game, HUD and texts)
 bool Host_PauseDimmed();
 // The game is paused (any pause, dimmed or not)
 bool Host_Paused();
@@ -60,7 +60,15 @@ bool HdMenu_HandleKey(int code, int mod, bool pressed);
 bool HdMenu_HandlePadButton(int button, bool pressed);
 void HdMenu_HandleStick(uint8 dir_bits);
 // Disegna il menu sopra l'immagine del gioco (pixel 0x00RRGGBB)
+// HdMenu_DrawUnder draws what goes under them: texts, HUD and item menu, with the
+// darkening and blur of the options menu and of the dimmed pause
+void HdMenu_DrawUnder(uint8 *pixels, int pitch, int width, int height, int scale);
 void HdMenu_Draw(uint8 *pixels, int pitch, int width, int height, int scale);
+// Options menu open, and nothing changes any more under it (the game is
+// stopped): the picture HdMenu_DrawUnder finished stays good for the next draws
+bool HdMenu_UnderStill(void);
+// Something seen under the menu changed: it has to be drawn again
+void HdMenu_UnderChanged(void);
 
 // Mostra un breve messaggio in basso sullo schermo
 void HdMenu_ShowMessage(const char *msg);
@@ -84,11 +92,17 @@ bool HdMenu_LastInputPad(void);
 int HdMenu_FilterInput(int inputs);
 
 // Da chiamare dopo ogni frame di gioco (con l'audio bloccato)
-void HdMenu_AfterFrame(void);
+// (drawn: false for the frames the turbo does not show)
+void HdMenu_AfterFrame(bool drawn);
 
 // Testo nitido: rettangolo (in pixel del frame) del riquadro dei dialoghi da
 // ridisegnare sopra lo shader, e ingrandimento 4x per pixel art.
 bool HdText_GetRect(int frame_w, int frame_h, int *x, int *y, int *w, int *h);
 const uint32 *HdText_Scale4x(const uint8 *src, int src_pitch, int x, int y, int w, int h);
+
+#include "snes/saveload.h"
+// Rewind only (zelda_rtl.c)
+void HdMenu_RewindFrame(void);
+void HdMenu_RewindIO(SaveLoadFunc *func, void *ctx);
 
 #endif  // ZELDA3_HD_MENU_H_
