@@ -25,7 +25,7 @@ float HdZoom_Amount(void);
 
 // The PPU draws the game's frame, as always, at a point of the picture; the
 // rest comes from the area images and the live copies. nx, ny: world point of
-// the frame's corner; cx, cy: middle of the view, from that corner
+// the frame's corner; cx, cy: middle of Link, from that corner
 void HdZoom_Place(int nx, int ny, int cx, int cy);
 // The frame inside the picture, and in the world
 void HdZoom_Frame(int *x, int *y, int *w, int *h);

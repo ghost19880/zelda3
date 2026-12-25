@@ -181,6 +181,9 @@ void HdHud_BeforeRender(Ppu *ppu) {
   ppu->bg3OutHudExt = ppu->hudGba || view_ext >= 32 ? view_ext : 0;
   ppu->bg3OutHudBoxRow = ppu->hudSplitButtons && view_ext < 32;
   ppu->hudBoxRow = classic && ppu->hudSplitButtons && (ppu->hudGba ? narrow : !ppu->hudSplitExt);
+  // zoomed out with the whole frame shown (hd_zoom.c): at its edges, as always
+  if (!g_config.view_w)
+    ppu->bg3OutHudExt = ppu->hudSplitExt, ppu->bg3OutHudBoxRow = ppu->hudBoxRow;
 }
 
 void HdHud_CanTalk(void) {

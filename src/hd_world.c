@@ -1278,6 +1278,8 @@ static void ForgetEnemies(int i) {
 
 static void LiveDropAll(void);
 static void LiveDropArea(int a);
+struct LiveArea;
+static bool LiveTakeIn(struct LiveArea *la, int k);
 static void TrailClear(void);
 
 void HdWorld_ResetStates(void) {
@@ -2179,6 +2181,17 @@ static int AreaIsland(int cell, bool dark, bool lake_warp) {
   if (dark && lake_warp && (cell == 0x35 || cell == 0x36 || cell == 0x3d || cell == 0x3e))
     return 3;
   return 0;
+}
+
+// Not past the edge of the map, nor from Death Mountain to the plain (the view
+// stops there), nor on for ever: a bit more than the zoom can show
+bool HdWorld_ArrowCanFly(int x, int y) {
+  enum { kArrowRange = 1280 };
+  if (x < 0 || y < 0 || x >= 4096 || y >= kWorldBottom || !HdWorld_TerrainKnown(x, y))
+    return false;
+  if (abs(x - link_x_coord) > kArrowRange || abs(y - link_y_coord) > kArrowRange)
+    return false;
+  return IsMountainCell((y >> 9) * 8 + (x >> 9)) == IsMountainCell(overworld_screen_index & 0x3f);
 }
 
 static bool MountainAbove(int head, int *top) {
@@ -3670,7 +3683,14 @@ static void ForgetKilled(AreaState *st, uint16 blk) {
 // (before, it vanished in view when Link changed area). The copy is rebuilt
 // from the area's records, so a copy already running picks it up too.
 // False when it can't (not at home, area not remembered, no room)
+static bool GuestBackHomeIn(int k, struct LiveArea *la);
 static bool GuestBackHome(int k) {
+  return GuestBackHomeIn(k, NULL);
+}
+
+// la: the running copy of its home, which takes it in at once; NULL: the copy
+// is made again
+static bool GuestBackHomeIn(int k, struct LiveArea *la) {
   if (!IsMarkedCarried(k))
     return false;
   int a = carried_area[k] & 0x7f;
@@ -3687,7 +3707,8 @@ static bool GuestBackHome(int k) {
   r->blk = blk;
   r->x = SpriteWorldX(k), r->y = SpriteWorldY(k), r->z = sprite_z[k];
   SaveFields(k, r->data);
-  LiveDropArea(a);
+  if (!la || !LiveTakeIn(la, k))
+    LiveDropArea(a);
   Guest *g = GuestFind(k);
   if (g)
     g->used = false;
@@ -3887,6 +3908,7 @@ void HdWorld_RedrawImages(void) {
 // Dopo il caricamento di un salvataggio (il mondo persistente e' ripartito
 // da zero): chi seguiva Link resta sconfitto nella sua area
 void HdWorld_AfterLoad(void) {
+  HdWorld_ClearFarPieces();
   g_render_all_next = true;
   // the free view starts again from the loaded game (not from the old view)
   g_vis_valid = false, g_vis_glide = false;
@@ -4169,6 +4191,27 @@ void HdWorld_BeforeRender(int width, int height) {
       else if (g_sprite_oam_owner[i] != 0xff)
         owner[g_sprite_oam_owner[i]] = true;
     }
+  // and with Link what is on him (the arrow on the drawn bow, the sparkles of
+  // a charge): left to the game, the arrow behind him showed over his body
+  extern uint8 g_ancilla_oam_owner[128];  // ancilla.c
+  extern uint16 g_ancilla_oam_frame[128];
+  int lx = 0, ly = 0;
+  bool link_seen = false, on_link[kAncilla_Slots] = { 0 };
+  for (int i = 0; i < 128 && !link_seen; i++)
+    if (g_link_oam_mask[i] && (mp->oam[i * 2] >> 8 != 0xf0 || mp->objShowF0[i]))
+      lx = mp->objX[i], ly = mp->objY[i], link_seen = true;
+#define ON_ANCILLA(i) (!menu && !g_hidden[i] && !g_link_oam_mask[i] && g_sprite_oam_owner[i] == 0xff && \
+                       g_ancilla_oam_frame[i] == (frame_counter | 0x100) && g_ancilla_oam_owner[i] < kAncilla_Slots)
+  for (int i = 0; i < 128 && link_seen; i++)
+    if (ON_ANCILLA(i) && (mp->oam[i * 2] >> 8 != 0xf0 || mp->objShowF0[i]) &&
+        abs(mp->objX[i] - lx) < 32 && abs(mp->objY[i] - ly) < 32) {
+      on_link[g_ancilla_oam_owner[i]] = true;
+      link |= sel[i];
+    }
+  for (int i = 0; i < 128 && link; i++)
+    if (ON_ANCILLA(i) && on_link[g_ancilla_oam_owner[i]])
+      sel[i] = true;
+#undef ON_ANCILLA
   for (int i = 0; i < 128; i++)
     if (!sel[i] && !g_hidden[i] && (g_link_oam_mask[i] ? link : g_sprite_oam_owner[i] != 0xff && owner[g_sprite_oam_owner[i]]))
       sel[i] = true;
@@ -4304,6 +4347,33 @@ static void LiveDropArea(int a) {
   for (int i = 0; i < kMaxLive; i++)
     if ((g_live[i].head & 0x7f) == a)
       g_live[i].used = false;
+}
+
+// The copy takes in enemy k of the real game (sprite_N_word already the one of
+// its area), in a free slot. It starts without a chase (ChaseStep finds it
+// again): coming into the real game had made it a chaser
+static bool LiveTakeIn(LiveArea *la, int k) {
+#define IN_COPY(p) (la->ram + ((uint8 *)(p) - g_ram))
+  int j = -1;
+  for (int i = 0; i < 16; i++) {
+    if (!*IN_COPY(&sprite_state[i]))
+      j = i;
+    else if (!memcmp(IN_COPY(&sprite_N_word[i]), &sprite_N_word[k], 2))
+      return false;
+  }
+  if (j < 0)
+    return false;
+  for (int f = 0; f < countof(kSpriteFields); f++) {
+    const SpriteField *sf = &kSpriteFields[f];
+    memcpy(la->ram + sf->addr + j * sf->size, g_ram + sf->addr + k * sf->size, sf->size);
+  }
+  memcpy(IN_COPY(&sprite_N_word[j]), &sprite_N_word[k], 2);
+  *IN_COPY(&sprite_room[j]) = (uint8)la->head;
+  uint16 blk = sprite_N_word[k];
+  *IN_COPY(&overworld_sprite_was_loaded[blk >> 3]) |= 0x80 >> (blk & 7);
+  la->chase[j] = 0, la->chase_type[j] = sprite_type[k];
+  return true;
+#undef IN_COPY
 }
 
 static bool LivePresent(int head) {
@@ -4617,7 +4687,8 @@ static void CollectLinkHits(void) {
     if (!(rules & kAncWorld_Hits))
       continue;
     int x = Ancilla_GetX(i), y = Ancilla_GetY(i);
-    if (x + 16 <= vx || x >= vx + vw || y + 16 <= vy || y >= vy + vh)
+    // (arrows and Somaria's blasts fly on also out of it: Ancilla_FliesOn)
+    if (ancilla_type[i] != 9 && ancilla_type[i] != 1 && (x + 16 <= vx || x >= vx + vw || y + 16 <= vy || y >= vy + vh))
       continue;
     int r = (rules & kAncWorld_Wide) ? kBombReach : kWeaponReach;
     g_link_hits[g_n_link_hits++] = (LinkHit){ x - r, y - r, x + 16 + r, y + 16 + r };
@@ -4632,6 +4703,35 @@ static bool TouchesLinkHit(int k) {
       return true;
   }
   return false;
+}
+
+// An enemy a weapon brought into the real game (CollectLinkHits) and that no
+// weapon touches any more, missed or alive after the hit, goes on in the copy
+// of its area from where it stands. Before, it kept its slot until Link
+// changed area, and once 4 were left (kHdSpareSlots) the arrows flying far
+// went through the enemies around. The zoom has no part in it
+static void ReturnStruckGuests(int cur) {
+  bool collected = false;
+  for (int k = 0; k < 16; k++) {
+    if (sprite_state[k] != 9 || !IsMarkedCarried(k) || (carried_area[k] & 0x7f) == (cur & 0x7f) ||
+        g_thrown[k] || g_flyer_left[k] || sprite_hit_timer[k] || sprite_give_damage[k] || sprite_F[k] ||
+        HdWorld_SpriteParked(k))
+      continue;
+    bool arrow = false;  // stuck in it (Ancilla0A_ArrowInTheWall)
+    for (int i = 0; i < kAncilla_Slots; i++)
+      arrow |= ancilla_type[i] == 10 && ancilla_S[i] == k;
+    if (arrow)
+      continue;
+    if (!collected)
+      CollectLinkHits(), collected = true;
+    if (TouchesLinkHit(k))
+      continue;
+    for (int i = 0; i < kMaxLive; i++)
+      if (g_live[i].used && (g_live[i].head & 0x7f) == (carried_area[k] & 0x7f)) {
+        GuestBackHomeIn(k, &g_live[i]);
+        break;
+      }
+  }
 }
 
 // Room in the real game for one more: all free slots for shots, the free
@@ -4797,6 +4897,7 @@ void HdWorld_TickNeighbors(void) {
   // are made (coming out of a house, before its circle has opened)
   if (!still) {
     TrackMain();
+    ReturnStruckGuests(BYTE(overworld_screen_index));
     GuestsFromCopies();
     // anche nell'area di Link tutti i nemici sono presenti, non solo quelli
     // vicini alla telecamera
@@ -5095,6 +5196,35 @@ static void DrawArrowList(uint8 *pixels, int pitch, int width, int height, int c
   }
 }
 
+// Pieces of Link's shots that fly on (ancilla.c Ancilla_FliesOn) and of the
+// arrows' sparkles past the game's frame
+typedef struct FarPiece { int x, y; uint8 chr, flags; } FarPiece;
+static FarPiece g_far_pieces[4 * kAncilla_Slots];
+static int g_n_far_pieces;
+
+void HdWorld_ClearFarPieces(void) {
+  g_n_far_pieces = 0;
+}
+
+void HdWorld_AddFarPiece(int x, int y, uint8 chr, uint8 flags) {
+  if (g_n_far_pieces < countof(g_far_pieces))
+    g_far_pieces[g_n_far_pieces++] = (FarPiece){ x, y, chr, flags };
+}
+
+// Behind the tree canopies as in the game, but for those in front of all
+// (priority 3: an arrow shot from a higher ground)
+static void DrawFarPieces(uint8 *pixels, int pitch, int width, int height, int cam_x, int cam_y) {
+  for (int i = 0; i < g_n_far_pieces; i++) {
+    const FarPiece *f = &g_far_pieces[i];
+    if ((f->flags & 0x30) != 0x30 && BgHighAt(f->x + 4 - cam_x, f->y + 5 - cam_y))
+      continue;
+    ArrowRec r = { 0 };
+    r.x = f->x, r.y = f->y, r.n = 1;
+    r.chr[0] = f->chr, r.flags[0] = f->flags;
+    DrawArrowList(pixels, pitch, width, height, cam_x, cam_y, &r, 1);
+  }
+}
+
 static void DrawArrows(uint8 *pixels, int pitch, int width, int height, int cam_x, int cam_y) {
   int cur = ShownArea();
   for (int a = 0; a < 128; a++) {
@@ -5110,6 +5240,7 @@ static void DrawPersistent(uint8 *pixels, int pitch, int width, int height, int 
   DrawLive(pixels, pitch, width, height, cam_x, cam_y, ov);
   DrawGuests(pixels, pitch, width, height, ov);
   DrawArrows(pixels, pitch, width, height, cam_x, cam_y);
+  DrawFarPieces(pixels, pitch, width, height, cam_x, cam_y);
 }
 
 // Gioco normale: le frecce piantate dell'area si disegnano sopra lo schermo
@@ -5316,7 +5447,7 @@ void HdWorld_Composite(uint8 *pixels, int pitch, int width, int height) {
   // game's camera less than 16 px from the bottom of the area the last lines
   // are the area below, where the PPU's map wraps to tiles from the top
   bool view_in = cam_y >= ay && cam_y + height <= ay + as - kHiddenRows;
-  if (!mosaic && g_world_dx == 0 && g_world_dy == 0 && ppu->extraLeftRight == 0 && view_in) {
+  if (!mosaic && !HdZoom_Big() && g_world_dx == 0 && g_world_dy == 0 && ppu->extraLeftRight == 0 && view_in) {
     DrawPersistent(pixels, pitch, width, height, cam_x, cam_y, &ov);
     PrefetchNeighbors();
     return;

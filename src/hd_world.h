@@ -82,6 +82,11 @@ void HdWorld_DugHolesFrame(void);
 // La freccia k, ferma in un muro, resta li' finche' il mondo non torna com'era.
 // Vero se da ora la disegna hd_world.c (l'oggetto in volo si puo' togliere)
 bool HdWorld_KeepArrow(int k);
+// Link's arrows and Somaria's blasts past the game's frame (ancilla.c Ancilla_FliesOn): true while
+// the world goes on at (x, y); their pieces of this game frame, world pixels
+bool HdWorld_ArrowCanFly(int x, int y);
+void HdWorld_ClearFarPieces(void);
+void HdWorld_AddFarPiece(int x, int y, uint8 chr, uint8 flags);
 bool HdWorld_KeepEnemyArrow(int k, const uint8 *chr, const uint8 *flags, const int8 *dx, const int8 *dy);
 
 // Aree vicine dal vivo: una volta per frame di gioco, dopo la telecamera, i

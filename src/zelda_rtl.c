@@ -1506,10 +1506,15 @@ static void ZeldaDrawPpuFrameWith(uint8 *pixel_buffer, size_t pitch, uint32 rend
   // at its place inside it (hd_zoom.c)
   int pic_w = frame_w, pic_h = height, pic_x = 0, pic_y = 0;
   if (HdZoom_Big()) {
-    int vx, vy, vw, vh;
-    HdView_Rect(&vx, &vy, &vw, &vh);
+    int vw, vh;
+    // The game's frame can have Link far from its middle (out of a house, along
+    // the edge of an area): the picture is around Link. His place in the frame
+    // is without g_interp_alpha, as he is drawn (SpriteInterpPatch)
+    int z = (allow_scroll_z && link_z_coord != 0xffff) ? link_z_coord : 0;
+    int cx = (int16)(link_x_coord + g_trans_link_dx + 8 - BG2HOFS_copy2 - g_cam_dx) + g_zenv.ppu->extraLeftRight;
+    int cy = (int16)(link_y_coord - z + g_trans_link_dy + 12 - BG2VOFS_copy2 - g_cam_dy - 1);
     HdZoom_Place((int16)BG2HOFS_copy + g_render_bias_x - g_zenv.ppu->extraLeftRight,
-                 (int16)BG2VOFS_copy + g_render_bias_y + 1, vx + vw / 2, vy + vh / 2);
+                 (int16)BG2VOFS_copy + g_render_bias_y + 1, cx, cy);
     HdZoom_Size(&pic_w, &pic_h);
     HdZoom_Frame(&pic_x, &pic_y, &vw, &vh);
     g_zenv.ppu->renderBuffer = pixel_buffer + pic_y * pitch + pic_x * 4;

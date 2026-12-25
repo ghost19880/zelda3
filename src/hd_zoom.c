@@ -31,6 +31,8 @@ static struct {
   int x, y;             // frame inside the picture
   bool placed;
   int nx, ny;           // the frame in the world
+  int cx, cy;           // point of the frame in the middle of the picture
+  int pw, ph;           // size of the picture placed last
   int bias_x, bias_y;
 } g_z;
 
@@ -137,9 +139,10 @@ static int Fit(int mid, int n, int lo, int hi) {
 }
 
 // From one area to the next the borders the view stops at can change: it goes
-// to its new place sliding
-static int Slide(int at, int to) {
-  int d = to - at, m = IntMax(8, abs(d) / 8);
+// to its new place sliding. grown: pixels the picture has grown or shrunk by
+// since the last draw, which it follows at once
+static int Slide(int at, int to, int grown) {
+  int d = to - at, m = IntMax(8 + abs(grown), abs(d) / 8);
   return abs(d) <= m ? to : at + (d > 0 ? m : -m);
 }
 
@@ -147,13 +150,20 @@ void HdZoom_Place(int nx, int ny, int cx, int cy) {
   if (!g_z.big)
     return;
   int x0, y0, x1, y1, w = g_z.w, h = g_z.h;
+  // Link out of the frame (a scene has moved him): the view stays where it was
+  if (cx < 0 || cy < 0 || cx >= g_z.fw || cy >= g_z.fh) {
+    cx = g_z.placed ? g_z.cx : g_z.fw / 2;
+    cy = g_z.placed ? g_z.cy : g_z.fh / 2;
+  }
+  g_z.cx = cx, g_z.cy = cy;
   HdWorld_ZoomBorders(ny + cy, w, h, &x0, &y0, &x1, &y1);
   // the frame of the game is always whole inside the picture
   int x = Clamp(nx - Fit(nx + cx, w, x0, x1), 0, w - g_z.fw);
   int y = Clamp(ny - Fit(ny + cy, h, y0, y1), 0, h - g_z.fh);
-  g_z.x = Clamp(g_z.placed ? Slide(g_z.x, x) : x, 0, w - g_z.fw);
-  g_z.y = Clamp(g_z.placed ? Slide(g_z.y, y) : y, 0, h - g_z.fh);
+  g_z.x = Clamp(g_z.placed ? Slide(g_z.x, x, w - g_z.pw) : x, 0, w - g_z.fw);
+  g_z.y = Clamp(g_z.placed ? Slide(g_z.y, y, h - g_z.ph) : y, 0, h - g_z.fh);
   g_z.nx = nx, g_z.ny = ny;
+  g_z.pw = w, g_z.ph = h;
   g_z.placed = true;
 }
 

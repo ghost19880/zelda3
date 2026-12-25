@@ -2645,13 +2645,14 @@ static bool Link_PayMagicQuietly(uint8 x) {
 // Fire Rod as in Four Swords Adventures (FsaItems): with the button held
 // until the rod points ahead it stays out and keeps a stream of flames coming
 // (AncillaAdd_FireRodPuff), a new one every kRodPuffEvery frames, with no shot
-// first; a tap still shoots the classic shot, as the button goes up. The Ice
+// first; a tap still shoots the classic shot, as the button goes up, and the
+// button pressed again during that swing is no stream (LinkRod_Again). The Ice
 // Rod does the same with its own shots (AncillaAdd_IceRodPuff). FSA has no
 // magic: here the stream costs one shot of magic every kRodStreamPay frames
-// (the first one paid on the press) and stops when the magic runs out
+// (the first one as it starts) and stops when the magic runs out
 enum { kRodPuffEvery = 4, kRodStreamPay = 32, kRodStreamSfx = 16 };
 static uint16 g_rod_stream;
-static bool g_rod_shot_waits;
+static bool g_rod_shot_waits;  // held since the press: neither shot nor stream yet, nothing paid
 static bool g_rod_walk_speed;  // the stream or the bow gave Link the speed of the charged sword
 static uint8 g_bow_charge;
 
@@ -2797,6 +2798,40 @@ static bool LinkRod_Stream(void) {
   return true;
 }
 
+// Is there magic for one shot? Nothing is spent: with FsaItems it is paid only
+// as the shot or the stream leaves. Paid on the press, it was given back as the
+// button went up when no shot could leave (two in flight already), and the
+// magic meter went down and up
+static bool LinkRod_HasMagic(bool quiet) {
+  uint8 magic = link_magic_power;
+  bool ok = quiet ? Link_PayMagicQuietly(0) : LinkCheckMagicCost(0);
+  link_magic_power = magic;
+  return ok;
+}
+
+// The swing starts, the shot waiting for the button to go up (FsaItems)
+static void LinkRod_SwingStart(void) {
+  HdStats_Add(eq_selected_rod == 1 ? kStat_FireRod : kStat_IceRod);
+  link_debug_value_2 = 1;
+  g_rod_stream = 0;
+  g_rod_shot_waits = g_config.fsa_items;
+  link_delay_timer_spin_attack = 3;  // kRodAnimDelays[0]
+  link_animation_steps = 0;
+  player_handler_timer = 0;
+  link_item_in_hand = 1;
+}
+
+// FsaItems: the button pressed again during the swing and still down at its
+// end: another swing, which is a shot or, held on, the stream. Taken for the
+// first press still held, quick presses started the stream
+static bool LinkRod_Again(void) {
+  if (!g_config.fsa_items || is_standing_in_doorway || !Link_ItemButtonHeld(g_item_btn) ||
+      Link_ItemsBlockedByBossDeath() || !LinkRod_HasMagic(true))
+    return false;
+  LinkRod_SwingStart();
+  return true;
+}
+
 // The classic shot of the rod in hand
 static void LinkRod_Shot(void) {
   if (eq_selected_rod == 1)
@@ -2813,34 +2848,27 @@ void LinkItem_Rod() {  // 879eef
     g_item_btn = GetCurrentItemButtonIndex();
     g_rod_stream = 0;
     g_rod_shot_waits = false;
-    if (!LinkCheckMagicCost(0))
+    if (!(g_config.fsa_items ? LinkRod_HasMagic(false) : LinkCheckMagicCost(0)))
       goto out;
-    HdStats_Add(eq_selected_rod == 1 ? kStat_FireRod : kStat_IceRod);
-    link_debug_value_2 = 1;
-    if (g_config.fsa_items)
-      g_rod_shot_waits = true;
-    else if (eq_selected_rod == 1)
-      AncillaAdd_FireRodShot(2, 1);
-    else
-      AncillaAdd_IceRodShot(11, 1);
-    link_delay_timer_spin_attack = kRodAnimDelays[0];
-    link_animation_steps = 0;
-    player_handler_timer = 0;
-    link_item_in_hand = 1;
+    LinkRod_SwingStart();
+    if (!g_config.fsa_items)
+      LinkRod_Shot();
   }
   HaltLinkWhenUsingItems();
   link_direction &= ~0xf;
   // FsaItems: a tap shoots the classic shot as the button goes up
   if (g_rod_shot_waits && !Link_ItemButtonHeld(g_item_btn)) {
     g_rod_shot_waits = false;
-    LinkRod_Shot();
+    if (Link_PayMagicQuietly(0))
+      LinkRod_Shot();
   }
   if (!sign8(--link_delay_timer_spin_attack))
     return;
   // the rod held out: the stream instead of the shot (FsaItems)
   if (player_handler_timer == 2) {
+    bool stream = g_rod_shot_waits ? Link_PayMagicQuietly(0) : g_rod_stream != 0;
     g_rod_shot_waits = false;
-    if (LinkRod_Stream()) {
+    if (stream && LinkRod_Stream()) {
       link_delay_timer_spin_attack = 0;
       LinkItem_WalkStart();
       return;
@@ -2853,6 +2881,8 @@ void LinkItem_Rod() {  // 879eef
     link_delay_timer_spin_attack = kRodAnimDelays[player_handler_timer];
     return;
   }
+  if (!g_rod_stream && LinkRod_Again())
+    return;
   link_debug_value_2 = 0;
   link_speed_setting = 0;
   player_handler_timer = 0;
