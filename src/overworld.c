@@ -395,9 +395,11 @@ static const LakeTile kLakeClearing22[] = {
   {31, 24, 0x338},
   // the water beside the bank, as along the rest of the diagonal
   {31, 20, 0x2f8},
+  // the fence turns up at its left end and closes against the cliff
+  {29, 22, 0x29d}, {29, 23, 0x29d}, {29, 24, 0x10a}, {30, 24, 0x338},
 };
 static const LakeTile kLakeClearing1b[] = {
-  {0, 53, 0x399}, {0, 54, 0x39a}, {0, 55, 0x233}, {1, 55, 0x233},
+  {0, 53, 0x399}, {0, 54, 0x39a}, {0, 55, 0x290}, {1, 55, 0x39b},
   {0, 56, 0x338}, {1, 56, 0x338}, {2, 56, 0x338},
   {0, 57, 0x34}, {1, 57, 0x34}, {2, 57, 0x34},
   {0, 58, 0xaf}, {1, 58, 0x7e},
@@ -425,7 +427,7 @@ static void Overworld_LakeClearing(bool live) {
     p = kLakeClearing22, n = countof(kLakeClearing22);
     // the last one added: so it comes also in the quick saves made when the
     // rest was already there
-    if (dung_bg2[XY(22, 26)] == 0xae && dung_bg2[XY(31, 20)] == 0x2f8)
+    if (dung_bg2[XY(22, 26)] == 0xae && dung_bg2[XY(29, 22)] == 0x29d)
       return;
   } else if (area == 0x1b) {
     p = kLakeClearing1b, n = countof(kLakeClearing1b);
@@ -434,7 +436,7 @@ static void Overworld_LakeClearing(bool live) {
     // means it is missing; once lifted the block changes and the rock is not
     // put back
     bool no_rock = dark && dung_bg2[XY(2, 57)] == 0x34;
-    if (dung_bg2[XY(2, 56)] == 0x338 && dung_bg2[XY(1, 55)] == 0x233 && !no_rock)
+    if (dung_bg2[XY(2, 56)] == 0x338 && dung_bg2[XY(1, 55)] == 0x39b && !no_rock)
       return;
   } else {
     return;
