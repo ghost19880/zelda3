@@ -376,8 +376,8 @@ static void Overworld_FourSwordsPalace(bool live) {
 
 // Radura sotto il lago a sud del castello (opzione LakeClearing): tolta la fila
 // alta di alberi a sinistra della staccionata (aree 0x22 e 0x1b), il bordo
-// degli alberi rimasti si allinea a quello sotto la staccionata, che ora
-// arriva dritta fino al bordo dell'area. Blocchi map16 esistenti: 0x34 prato,
+// degli alberi rimasti si allinea a quello sotto la staccionata, che
+// comincia dove finisce la scogliera. Blocchi map16 esistenti: 0x34 prato,
 // 0x233 prato sotto il muretto, 0x338 staccionata; bordo alto degli alberi
 // sopra la fila 14 15 16: af 7e b1, angolo sinistro ae, lato sinistro b0
 typedef struct LakeTile { uint8 x, y; uint16 t; } LakeTile;
@@ -389,18 +389,21 @@ static const LakeTile kLakeClearing22[] = {
   {21, 27, 0x34}, {22, 27, 0xb0},
   // la scogliera scende di un passo in piu' (stessi blocchi della diagonale)
   // e finisce all'altezza della fascia sotto il muretto dell'area 0x1b
-  {31, 21, 0x2f7}, {31, 22, 0x1f2}, {30, 23, 0x126}, {31, 23, 0x11e},
-  // un palo della staccionata in piu' sul bordo, attaccato a quella
-  // dell'area 0x1b: senza mondo continuo Link non resta incastrato nell'angolo
-  {31, 24, 0x338},
-  // the water beside the bank, as along the rest of the diagonal
-  {31, 20, 0x2f8},
-  // the fence turns up at its left end and closes against the cliff
-  {29, 22, 0x29d}, {29, 23, 0x29d}, {29, 24, 0x10a}, {30, 24, 0x338},
+  // the wall goes straight down one block more before the diagonal, whose
+  // corner is on the edge of the area
+  {31, 19, 0x2cd},
+  {28, 20, 0x127}, {29, 20, 0x131}, {30, 20, 0x2c5}, {31, 20, 0x2e4},
+  {28, 21, 0x11e}, {29, 21, 0x1f2}, {30, 21, 0x2f7}, {31, 21, 0x399},
+  {28, 22, 0x126}, {29, 22, 0x11e}, {30, 22, 0x1f2}, {31, 22, 0x39a},
+  {28, 23, 0x71}, {29, 23, 0x126}, {30, 23, 0x11e}, {31, 23, 0x290},
+  {30, 24, 0x126}, {31, 24, 0x11d},
+  // tufts of grass where the trees were
+  {23, 24, 0x35}, {24, 24, 0xda}, {25, 24, 0xe1}, {26, 24, 0xe2}, {27, 24, 0xda},
+  {24, 25, 0xda}, {25, 25, 0xda}, {26, 25, 0xda}, {27, 25, 0xe2},
 };
 static const LakeTile kLakeClearing1b[] = {
-  {0, 53, 0x399}, {0, 54, 0x39a}, {0, 55, 0x290}, {1, 55, 0x39b},
-  {0, 56, 0x338}, {1, 56, 0x338}, {2, 56, 0x338},
+  {0, 53, 0x325}, {0, 54, 0x327}, {0, 55, 0x290}, {1, 55, 0x39b}, {2, 55, 0x233},
+  {0, 56, 0x11d}, {1, 56, 0x125}, {2, 56, 0x338},
   {0, 57, 0x34}, {1, 57, 0x34}, {2, 57, 0x34},
   {0, 58, 0xaf}, {1, 58, 0x7e},
 };
@@ -427,7 +430,7 @@ static void Overworld_LakeClearing(bool live) {
     p = kLakeClearing22, n = countof(kLakeClearing22);
     // the last one added: so it comes also in the quick saves made when the
     // rest was already there
-    if (dung_bg2[XY(22, 26)] == 0xae && dung_bg2[XY(29, 22)] == 0x29d)
+    if (dung_bg2[XY(22, 26)] == 0xae && dung_bg2[XY(31, 24)] == 0x11d)
       return;
   } else if (area == 0x1b) {
     p = kLakeClearing1b, n = countof(kLakeClearing1b);
@@ -436,7 +439,7 @@ static void Overworld_LakeClearing(bool live) {
     // means it is missing; once lifted the block changes and the rock is not
     // put back
     bool no_rock = dark && dung_bg2[XY(2, 57)] == 0x34;
-    if (dung_bg2[XY(2, 56)] == 0x338 && dung_bg2[XY(1, 55)] == 0x39b && !no_rock)
+    if (dung_bg2[XY(1, 56)] == 0x125 && dung_bg2[XY(0, 53)] == 0x325 && !no_rock)
       return;
   } else {
     return;
