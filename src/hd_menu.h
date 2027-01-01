@@ -34,6 +34,9 @@ uint32 Host_GetPpuRenderFlags();
 void Host_SetPpuRenderFlags(uint32 flags);
 // Stretch and linear filtering of g_config applied at once
 void Host_ApplyScreenOptions(void);
+int Host_GetWindowScale(void);
+bool Host_CanScaleWindow(void);  // not full screen, maximized or minimized
+void ChangeWindowScale(int scale_step);
 // Another GLSL shader at once (NULL = none), with OpenGL only
 void Host_SetShader(const char *path);
 void Host_ClearInputs();

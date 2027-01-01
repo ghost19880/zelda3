@@ -11,6 +11,8 @@
 // l'NMI ha scritto le strisce nella mappa dello sfondo, cambia le parole
 // inglesi con quelle italiane nelle stesse righe
 void ScreensIt_FileSelectAfterStripes(void);
+// A quick save was loaded: the scroll of the name entry of older ones
+void ScreensIt_LoadedState(void);
 
 // Didascalie della scena del finale: dati nel formato di kEnding0_Data
 // (orig..orig_end sono quelli originali della scena, servono le righe).

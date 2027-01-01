@@ -1207,6 +1207,18 @@ static void Overworld_LakeGuard(void) {
   Overworld_LoadProximaSpriteIfAlive(kBlk);
 }
 
+// Walking through walls Link went out of the map of the world, where there is no area: the camera
+// stayed behind and, when he came back, went the wrong way.  Limits: the last pixels before the game
+// would change area
+static void Overworld_KeepLinkInWorld(void) {
+  enum { kMinX = 6, kMaxX = 4096 - 0x19, kMinY = 4, kMaxY = 4096 - 0x1d };
+  if (!cheatWalkThroughWalls || overworld_screen_index >= 0x80)
+    return;
+  int x = (int16)link_x_coord, y = (int16)link_y_coord;
+  link_x_coord = x < kMinX ? kMinX : x > kMaxX ? kMaxX : x;
+  link_y_coord = y < kMinY ? kMinY : y > kMaxY ? kMaxY : y;
+}
+
 void Module09_00_PlayerControl() {  // 82a53c
   if (!nmi_load_bg_from_vram)
     Overworld_GbaAddTiles(true), Overworld_LakeClearing(true), Overworld_RiverShore(true), Overworld_DarkWorldShopsGba(true), Overworld_FourSwordsPalace(true), HdCave_PlayerControl();
@@ -1238,6 +1250,8 @@ void Module09_00_PlayerControl() {  // 82a53c
   Link_Main();
   if (super_bomb_indicator_unk2 != 0xff)
     Hud_SuperBombIndicator();
+  if (main_module_index == 9)
+    Overworld_KeepLinkInWorld();
   current_area_of_player = (link_y_coord & 0x1e00) >> 5 | (link_x_coord & 0x1e00) >> 8;
   Graphics_LoadChrHalfSlot();
   Overworld_OperateCameraScroll();

@@ -3001,6 +3001,7 @@ void SaveLoadSlot(int cmd, int which) {
     if (cmd != kSaveLoad_Save) {
       HdAch_LoadedState();
       HdStats_LoadedState();
+      ScreensIt_LoadedState();
     }
     // the palette in the save is the one of the Link sprite in use when it
     // was made: Link takes the colors of the sprite chosen now (LinkGraphics)

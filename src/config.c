@@ -547,6 +547,8 @@ static bool HandleIniConfig(int section, const char *key, char *value) {
       int h = 224, num = 0, den = 1;
       bool nospr = false, novis = false;
       while ((s = NextDelim(&value, ',')) != NULL) {
+        if (s[0] >= '1' && s[0] <= '9')
+          snprintf(g_config.aspect_name, sizeof(g_config.aspect_name), "%s", s);
         if (strcmp(s, "extend_y") == 0)
           h = 240, g_config.extend_y = true;
         else if (strcmp(s, "16:9") == 0)
@@ -566,6 +568,7 @@ static bool HandleIniConfig(int section, const char *key, char *value) {
         else
           return false;
       }
+      g_config.unchanged_sprites = nospr, g_config.no_visual_fixes = novis;
       // la larghezza si calcola dopo aver letto tutte le parole: con extend_y in
       // qualunque posizione il rapporto resta quello scelto (16:9 = 426x240)
       g_config.extended_aspect_ratio = num ? (h * num / den - 256) / 2 : 0;

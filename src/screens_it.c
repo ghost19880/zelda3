@@ -96,12 +96,12 @@ static int FsBottom(char c) {
 // Spanish (es): the game's letters have no accents nor inverted marks
 // French (fr, fr-c) and German (de): the words of the official versions, in
 // full, with their I with serifs; the German O umlaut and the French E acute
-// and U grave (missing there) are drawn. The scrolls are widened for them as
-// in those versions (FsOfficialLayout)
+// and U grave (missing there) are drawn. The scrolls are made as long as
+// the titles (FitTitleScroll)
 static const struct {
   const char *en, *it, *es, *fr, *de;
   uint8 module;  // 0: in tutte le schermate della selezione
-  uint8 row;     // 0: in ogni riga (3: cartiglio in alto)
+  uint8 row;     // 0: in ogni riga (3 e 5: cartiglio in alto)
 } kFileSelectWords[] = {
   { "PLAYER  SELECT", "SCEGLI PARTITA", "ELIGE PARTIDA", "\xc9" "CRAN DE S\xc9LECTION", "SPIELER  AUSWAHL", 0, 3 },
   { "COPY  PLAYER", "COPIA PARTITA", "COPIA PARTIDA", "COPIER  JOUEUR", "SPIELER KOPIEREN", 0, 3 },
@@ -117,7 +117,7 @@ static const struct {
   { "QUIT", "ANNULLA", "SALIR", "ANNULATION", "BEENDEN", 2 },
   { "QUIT", "ANNULLA", "SALIR", "QUITTER", "BEENDEN", 0 },
   { "ERASE THIS PLAYER", "CANCELLA QUESTA PARTITA", "BORRAR ESTA PARTIDA", "VALIDATION", "SPIELER L\xd6SCHEN", 0 },
-  { "REGISTER  YOUR  NAME", " SCRIVI IL TUO NOME", " ESCRIBE TU NOMBRE", " INSCRIS TON NOM", " NAME  EINGEBEN", 4 },
+  { "REGISTER  YOUR  NAME", " SCRIVI IL TUO NOME", " ESCRIBE TU NOMBRE", " INSCRIS TON NOM", " NAME  EINGEBEN", 4, 5 },
   { " END", "FINE", " FIN", " FIN", "ENDE", 4 },
 };
 
@@ -138,10 +138,8 @@ static bool FsMatch(const uint16 *map, int a, const char *s) {
 }
 
 // The French and German versions lay out the file select screens like the
-// US one, with the same tiles, except for: the wooden scroll at the top of the
-// select, copy and erase screens, wider (right end at column 25 in French, 23
-// in German, instead of 21); the scroll of the name entry, narrower (right end
-// at column 22 in French, 21 in German, instead of 27); and on the copy screen
+// US one, with the same tiles, except for: the wooden scroll of the title
+// (FitTitleScroll, in every language); and on the copy screen
 // the list of the players to copy, the list of the targets with its box and
 // the fairy that points at them, one column to the left. The background map
 // is at 0x1000, the letters at 0x6000; p are the stripes just written
@@ -185,41 +183,89 @@ static void FsNameKeyboard(void) {
 #undef FS_KEY
 }
 
+// Letters of the longest title of the file select screens in this language
+static int LongestTitle(void) {
+  int longest = 0;
+  for (int k = 0; k < countof(kFileSelectWords); k++) {
+    if (!kFileSelectWords[k].row)
+      continue;
+    const char *s = !ScreensTr() ? kFileSelectWords[k].en : HudEs_Active() ? kFileSelectWords[k].es :
+                    HudFr_Active() ? kFileSelectWords[k].fr : HudDe_Active() ? kFileSelectWords[k].de :
+                    kFileSelectWords[k].it;
+    while (*s == ' ')
+      s++;
+    int n = (int)strlen(s);
+    longest = n > longest ? n : longest;
+  }
+  return longest;
+}
+
+// The wooden scroll with the title at the top of the file select screens: the
+// same width in all of them, for the longest title of the language with one
+// blank column on each side; the titles begin after the left one. bg1 is the
+// scroll and the checkered background (SelectFile_Func1), text the letters
+static void FitTitleScroll(void) {
+  static const uint16 kEnd[5][2] = {
+    { 0x758a, 0x7589 }, { 0x759a, 0x7599 }, { 0x75aa, 0x75a9 }, { 0x75ad, 0x759d }, { 0x75ab, 0x75ac },
+  };
+  static const uint16 kNameEnd[4][2] = {
+    { 0x558a, 0x5589 }, { 0x559a, 0x5599 }, { 0x559a, 0x5599 }, { 0x55ad, 0x559d },
+  };
+  static const uint16 kBack[4] = { 0x3581, 0x3582, 0x3591, 0x3592 };
+  enum { kLeft = 2, kInside = 4, kMaxEnd = 28 };  // the left end, two columns
+  if (main_module_index < 1 || main_module_index > 4)
+    return;
+  bool name = main_module_index == 4;
+  int top = name ? 4 : 2;
+  uint16 *bg1 = &g_zenv.vram[0x1000], *text = &g_zenv.vram[0x6000 + (top + 1) * 32];
+  if (bg1[top * 32 + kLeft] != (name ? 0x1589 : 0x3589))
+    return;
+  int start = kInside + 1;
+  int first = kInside, last = kMaxEnd;
+  while (first <= last && (text[first] & 0x3ff) == 0xa9)
+    first++;
+  while (last >= first && (text[last] & 0x3ff) == 0xa9)
+    last--;
+  if (first > last)
+    return;  // the title is not there yet
+  if (first != start) {
+    int n = last - first + 1;
+    for (int r = 0; r < 2; r++) {
+      uint16 *row = &text[r * 32], word[32];
+      memcpy(word, &row[first], n * sizeof(uint16));
+      for (int c = first; c <= last; c++)
+        row[c] = (row[c] & ~0x3ff) | 0xa9;
+      memcpy(&row[start], word, n * sizeof(uint16));
+    }
+    last = start + n - 1;
+  }
+  // a quick save can hold a longer title, of another language
+  int longest = LongestTitle(), n = last - start + 1;
+  int end = start + (n > longest ? n : longest) + 2;
+  if (end > kMaxEnd)
+    end = kMaxEnd;
+  for (int r = 0; r < 5; r++) {
+    uint16 *row = &bg1[(top + r) * 32];
+    for (int c = 6; c <= end; c++)
+      row[c] = row[4 + (c & 1)];  // the inside repeats every two columns
+    if (!name)
+      row[end - 1] = kEnd[r][0], row[end] = kEnd[r][1];
+    else if (r < 4)
+      row[end - 1] = kNameEnd[r][0], row[end] = kNameEnd[r][1];
+    for (int c = end + 1; c <= kMaxEnd; c++)
+      row[c] = kBack[((top + r) & 1) * 2 + (c & 1)];
+  }
+}
+
+// Quick saves made in these screens with the older scrolls
+void ScreensIt_LoadedState(void) {
+  FitTitleScroll();
+}
+
 static void FsOfficialLayout(const uint8 *p) {
-  bool fr = HudFr_Active();
   uint16 *bg1 = &g_zenv.vram[0x1000], *map = &g_zenv.vram[0x6000];
   if (main_module_index == 4 && nmi_load_bg_from_vram == 5)
     FsNameKeyboard();
-  if (bg1[2 * 32 + 2] == 0x3589 && bg1[2 * 32 + 21] == 0x7589) {
-    int end = fr ? 25 : 23;
-    for (int c = 20; c <= end; c++) {
-      int k = c < end - 1 ? 0 : c - (end - 1) + 1;  // 0 inside, 1-2 right end
-      static const uint16 kScroll[5][3] = {
-        { 0x358b, 0x758a, 0x7589 },  // + 1 at odd columns inside
-        { 0x347f, 0x759a, 0x7599 },
-        { 0x347f, 0x75aa, 0x75a9 },
-        { 0x359b, 0x75ad, 0x759d },  // + 1 at odd columns inside
-        { 0x35ab, 0x75ab, 0x75ac },  // + 1 at odd columns inside
-      };
-      for (int r = 0; r < 5; r++)
-        bg1[(2 + r) * 32 + c] = kScroll[r][k] + (k == 0 && r != 1 && r != 2 && (c & 1));
-    }
-  }
-  if (main_module_index == 4 && bg1[4 * 32 + 27] == 0x5589) {
-    int end = fr ? 22 : 21;
-    static const uint16 kScrollEnd[4][2] = {
-      { 0x558a, 0x5589 }, { 0x559a, 0x5599 }, { 0x559a, 0x5599 }, { 0x55ad, 0x559d },
-    };
-    for (int r = 0; r < 4; r++) {
-      bg1[(4 + r) * 32 + end - 1] = kScrollEnd[r][0];
-      bg1[(4 + r) * 32 + end] = kScrollEnd[r][1];
-    }
-    // past the end, the checkered background of the screen (SelectFile_Func1)
-    static const uint16 kBack[4] = { 0x3581, 0x3582, 0x3591, 0x3592 };
-    for (int r = 4; r <= 8; r++)
-      for (int c = end + 1; c <= 27; c++)
-        bg1[r * 32 + c] = kBack[(r & 1) * 2 + (c & 1)];
-  }
   if (main_module_index != 2)
     return;
   // the box of the targets (CopyFile_SelectionAndBlinker), one column wider
@@ -256,7 +302,7 @@ static void FsOfficialLayout(const uint8 *p) {
   }
 }
 
-void ScreensIt_FileSelectAfterStripes(void) {
+static void FsTranslateWords(void) {
   if (!ScreensTr() || main_module_index < 1 || main_module_index > 4)
     return;
   bool es = HudEs_Active(), fr = HudFr_Active(), de = HudDe_Active();
@@ -306,6 +352,11 @@ void ScreensIt_FileSelectAfterStripes(void) {
     if ((t == kFsEAcuteMark && below != kFsEAcuteTop) || (t == kFsUGraveMark && below != kFsUGraveTop))
       map[a] = (map[a] & ~0x3ff) | 0xa9;
   }
+}
+
+void ScreensIt_FileSelectAfterStripes(void) {
+  FsTranslateWords();
+  FitTitleScroll();
 }
 
 // ---------------------------------------------------------------------------

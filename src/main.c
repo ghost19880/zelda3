@@ -206,8 +206,16 @@ void NORETURN DieCode(const char *code, const char *detail, const char *error) {
   Die(error);
 }
 
+int Host_GetWindowScale(void) {
+  return g_current_window_scale;
+}
+
+bool Host_CanScaleWindow(void) {
+  return (SDL_GetWindowFlags(g_window) & (SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MINIMIZED | SDL_WINDOW_MAXIMIZED)) == 0;
+}
+
 void ChangeWindowScale(int scale_step) {
-  if ((SDL_GetWindowFlags(g_window) & (SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MINIMIZED | SDL_WINDOW_MAXIMIZED)) != 0)
+  if (!Host_CanScaleWindow())
     return;
   int screen = SDL_GetWindowDisplayIndex(g_window);
   if (screen < 0) screen = 0;

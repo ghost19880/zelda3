@@ -53,6 +53,8 @@ enum {
   kPage_General,
   kPage_Interface,
   kPage_Achievements,  // turning them on, then the achievements, only to read
+  kPage_Cheats,
+  kPage_Advanced,  // its ids as on kPage_Game
   kNumPages,
 };
 
@@ -64,6 +66,10 @@ enum {
   kHeaderId = -1,
   // voci della pagina Grafica mostrate nella pagina Gioco, e di Gioco in Audio
   kGfxInGame = 200,
+  // options of the launcher's General, Graphics, Gameplay and Advanced pages (AddLauncherOption),
+  // with these ids on every page
+  kOpt_Scale = 120, kOpt_Render, kOpt_Ppu, kOpt_FrameDelay, kOpt_NoSpriteLimit,
+  kOpt_UnchangedSprites, kOpt_NoVisualFixes, kOpt_Aspect, kOpt_ExtendY, kOpt_End,
   kGameInAudio = 300,
   kRowHeight = 16,
   kMenuGrey = 0x606060,  // options that cannot be changed now
@@ -883,16 +889,85 @@ static void QuickSlotAction(int slot) {
 // The MSU version kept while the MSU is off (written again on turning it on)
 static uint8 g_msu_version = kMsuEnabled_Msu;
 
+// Options the game reads only when it starts: the menu changes g_next, for the ini, and
+// g_started keeps what the game started with
+typedef struct StartOptions {
+  uint8 aspect, render;  // index in kAspects, kRenders
+  bool extend_y, unchanged_sprites, no_visual_fixes, ppu;
+} StartOptions;
+static StartOptions g_started, g_next;
+static bool g_scale_dirty;
+static const char *const kAspects[5][2] = {
+  { "4:3", "Normale (4:3)" }, { "3:2", "Portatile / tablet (3:2)" }, { "16:9", "Panoramico (16:9)" }, { "16:10", "Steam Deck (16:10)" }, { "18:9", "Ultrapanoramico (18:9)" },
+};
+static const char *const kRenders[3][2] = { { "SDL", "SDL (predefinito)" }, { "SDL-Software", "SDL-Software" }, { "OpenGL", "OpenGL" } };
+
+// The cheats, in the order of the launcher: the first four work with their key
+static const struct { const char *ini, *label; bool *on; } kCheats[] = {
+  { "NoClip", "Attraversi i muri", &g_config.cheats.no_clip },
+  { "KillLink", "Morte istantanea", &g_config.cheats.kill_link },
+  { "Refill", "Riempi al massimo cuori e magia", &g_config.cheats.refill },
+  { "GiveKey", "Dai una chiave", &g_config.cheats.give_key },
+  { "OneHitKill", "Uccisione istantanea", &g_config.cheats.one_hit_kill },
+  { "InfiniteLife", "Vita infinita", &g_config.cheats.infinite_life },
+  { "InfiniteMagic", "Magia infinita", &g_config.cheats.infinite_magic },
+  { "InfiniteRupees", "Rupie infinite", &g_config.cheats.infinite_rupees },
+  { "InfiniteBombs", "Bombe infinite", &g_config.cheats.infinite_bombs },
+  { "InfiniteArrows", "Frecce infinite", &g_config.cheats.infinite_arrows },
+};
+enum { kCheatsWithKey = 4 };
+
 // At start-up: text speed from the ini. The effects read g_config directly,
 // so the menu changes them without copies
 void HdMenu_ApplyConfig() {
   g_text_speed = g_config.text_speed;
   if (g_config.enable_msu)
     g_msu_version = g_config.enable_msu;
+  StartOptions *o = &g_started;
+  for (int i = 0; i < countof(kAspects); i++)
+    if (!strcmp(kAspects[i][0], g_config.aspect_name))
+      o->aspect = i;
+  o->render = g_config.output_method == kOutputMethod_SDL ? 0 : g_config.output_method == kOutputMethod_SDLSoftware ? 1 : 2;
+  o->extend_y = g_config.extend_y;
+  o->unchanged_sprites = g_config.unchanged_sprites;
+  o->no_visual_fixes = g_config.no_visual_fixes;
+  o->ppu = g_config.new_renderer;
+  g_next = g_started;
 }
 
 static const char *Tr(const char *it) {
   static const char *const kTr[][2] = {
+    // the launcher's words for the options of its General, Graphics, Cheats and Advanced pages
+    { "Scala della finestra", "Window scaling" },
+    { "Metodo di rendering", "Render method" },
+    { "SDL (predefinito)", "SDL (Default)" },
+    { "PPU SNES ottimizzata", "Optimized SNES PPU" },
+    { "Niente ritardo dei frame", "Disable frame delay" },
+    { "Proporzioni", "Aspect ratio" },
+    { "Normale (4:3)", "Normal (4:3)" },
+    { "Portatile / tablet (3:2)", "Laptop / tablet (3:2)" },
+    { "Panoramico (16:9)", "Widescreen (16:9)" },
+    { "Steam Deck (16:10)", "Steam Deck (16:10)" },
+    { "Ultrapanoramico (18:9)", "Ultrawide (18:9)" },
+    { "Estendi Y", "Extend Y" },
+    { "Compatibilit\xc3\xa0", "Compatibility" },
+    { "Niente limite degli sprite", "No sprite limit" },
+    { "Sprite invariati", "Unchanged sprites" },
+    { "Niente correzioni grafiche", "No visual fixes" },
+    { "Avanzate", "Advanced" },
+    { "Trucchi", "Cheats" },
+    { "Trucchi con un tasto", "Cheats with a key" },
+    { "Sempre attivi", "Always active" },
+    { "Attraversi i muri", "Walk through walls" },
+    { "Morte istantanea", "Instant death" },
+    { "Riempi al massimo cuori e magia", "Fill hearts and magic" },
+    { "Dai una chiave", "Give one key" },
+    { "Uccisione istantanea", "Instant kill" },
+    { "Vita infinita", "Infinite life" },
+    { "Magia infinita", "Infinite magic" },
+    { "Rupie infinite", "Infinite rupees" },
+    { "Bombe infinite", "Infinite bombs" },
+    { "Frecce infinite", "Infinite arrows" },
     { "Obiettivo ottenuto!", "Achievement unlocked!" },
     { "Obiettivi", "Achievements" },
     { "Storia", "Story" },
@@ -1087,6 +1162,37 @@ static const char *Tr(const char *it) {
   // Spanish: the names of the GBA version (its dialogues and its ending), the
   // others as in the Spanish translation of pull request #2
   static const char *const kTrEs[][2] = {
+    // the launcher's words for the options of its General, Graphics, Cheats and Advanced pages
+    { "Scala della finestra", "Escala de la ventana" },
+    { "Metodo di rendering", "M\xc3\xa9todo de renderizado" },
+    { "SDL (predefinito)", "SDL (predeterminado)" },
+    { "PPU SNES ottimizzata", "PPU SNES optimizada" },
+    { "Niente ritardo dei frame", "Sin retardo de fotogramas" },
+    { "Proporzioni", "Proporciones" },
+    { "Normale (4:3)", "Normal (4:3)" },
+    { "Portatile / tablet (3:2)", "Port\xc3\xa1til / tablet (3:2)" },
+    { "Panoramico (16:9)", "Panor\xc3\xa1mico (16:9)" },
+    { "Steam Deck (16:10)", "Steam Deck (16:10)" },
+    { "Ultrapanoramico (18:9)", "Ultrapanor\xc3\xa1mico (18:9)" },
+    { "Estendi Y", "Ampliar Y" },
+    { "Compatibilit\xc3\xa0", "Compatibilidad" },
+    { "Niente limite degli sprite", "Sin l\xc3\xadmite de sprites" },
+    { "Sprite invariati", "Sprites sin cambios" },
+    { "Niente correzioni grafiche", "Sin correcciones gr\xc3\xa1" "ficas" },
+    { "Avanzate", "Avanzado" },
+    { "Trucchi", "Trucos" },
+    { "Trucchi con un tasto", "Trucos con una tecla" },
+    { "Sempre attivi", "Siempre activos" },
+    { "Attraversi i muri", "Atravesar muros" },
+    { "Morte istantanea", "Muerte instant\xc3\xa1nea" },
+    { "Riempi al massimo cuori e magia", "Llenar corazones y magia" },
+    { "Dai una chiave", "Dar una llave" },
+    { "Uccisione istantanea", "Muerte instant\xc3\xa1nea" },
+    { "Vita infinita", "Vida infinita" },
+    { "Magia infinita", "Magia infinita" },
+    { "Rupie infinite", "Rupias infinitas" },
+    { "Bombe infinite", "Bombas infinitas" },
+    { "Frecce infinite", "Flechas infinitas" },
     { "Obiettivo ottenuto!", "Logro obtenido" },
     { "Obiettivi", "Logros" },
     { "Storia", "Historia" },
@@ -1286,6 +1392,37 @@ static const char *Tr(const char *it) {
   // others coined in the same style); same order as kTrEs, then the words
   // that are the same in English
   static const char *const kTrFr[][2] = {
+    // the launcher's words for the options of its General, Graphics, Cheats and Advanced pages
+    { "Scala della finestra", "\xc3\x89" "chelle de la fen\xc3\xaatre" },
+    { "Metodo di rendering", "M\xc3\xa9thode de rendu" },
+    { "SDL (predefinito)", "SDL (par d\xc3\xa9" "faut)" },
+    { "PPU SNES ottimizzata", "PPU SNES optimis\xc3\xa9" "e" },
+    { "Niente ritardo dei frame", "Pas de d\xc3\xa9lai par image" },
+    { "Proporzioni", "Proportions" },
+    { "Normale (4:3)", "Normal (4:3)" },
+    { "Portatile / tablet (3:2)", "Portable / tablette (3:2)" },
+    { "Panoramico (16:9)", "Panoramique (16:9)" },
+    { "Steam Deck (16:10)", "Steam Deck (16:10)" },
+    { "Ultrapanoramico (18:9)", "Ultra-large (18:9)" },
+    { "Estendi Y", "\xc3\x89tendre Y" },
+    { "Compatibilit\xc3\xa0", "Compatibilit\xc3\xa9" },
+    { "Niente limite degli sprite", "Pas de limite de sprites" },
+    { "Sprite invariati", "Sprites inchang\xc3\xa9s" },
+    { "Niente correzioni grafiche", "Pas de corrections visuelles" },
+    { "Avanzate", "Avanc\xc3\xa9" },
+    { "Trucchi", "Triches" },
+    { "Trucchi con un tasto", "Triches avec une touche" },
+    { "Sempre attivi", "Toujours actives" },
+    { "Attraversi i muri", "Traverser les murs" },
+    { "Morte istantanea", "Mort instantan\xc3\xa9" "e" },
+    { "Riempi al massimo cuori e magia", "Remplir coeurs et magie" },
+    { "Dai una chiave", "Donner une cl\xc3\xa9" },
+    { "Uccisione istantanea", "\xc3\x89limination instantan\xc3\xa9" "e" },
+    { "Vita infinita", "Vie infinie" },
+    { "Magia infinita", "Magie infinie" },
+    { "Rupie infinite", "Rubis infinis" },
+    { "Bombe infinite", "Bombes infinies" },
+    { "Frecce infinite", "Fl\xc3\xa8" "ches infinies" },
     { "Obiettivo ottenuto!", "Succ\xc3\xa8s d\xc3\xa9" "bloqu\xc3\xa9 !" },
     { "Obiettivi", "Succ\xc3\xa8s" },
     { "Storia", "Histoire" },
@@ -1485,6 +1622,37 @@ static const char *Tr(const char *it) {
   // German: names from the dialogues of the official SNES PAL version (the
   // others coined in the same style); same order as kTrFr
   static const char *const kTrDe[][2] = {
+    // the launcher's words for the options of its General, Graphics, Cheats and Advanced pages
+    { "Scala della finestra", "Fensterskalierung" },
+    { "Metodo di rendering", "Rendering-Methode" },
+    { "SDL (predefinito)", "SDL (Standard)" },
+    { "PPU SNES ottimizzata", "Optimierte SNES-PPU" },
+    { "Niente ritardo dei frame", "Keine Frame-Verz\xc3\xb6gerung" },
+    { "Proporzioni", "Seitenverh\xc3\xa4ltnis" },
+    { "Normale (4:3)", "Normal (4:3)" },
+    { "Portatile / tablet (3:2)", "Laptop / Tablet (3:2)" },
+    { "Panoramico (16:9)", "Breitbild (16:9)" },
+    { "Steam Deck (16:10)", "Steam Deck (16:10)" },
+    { "Ultrapanoramico (18:9)", "Ultrabreit (18:9)" },
+    { "Estendi Y", "Y erweitern" },
+    { "Compatibilit\xc3\xa0", "Kompatibilit\xc3\xa4t" },
+    { "Niente limite degli sprite", "Kein Sprite-Limit" },
+    { "Sprite invariati", "Unver\xc3\xa4nderte Sprites" },
+    { "Niente correzioni grafiche", "Keine Grafikkorrekturen" },
+    { "Avanzate", "Erweitert" },
+    { "Trucchi", "Cheats" },
+    { "Trucchi con un tasto", "Cheats per Taste" },
+    { "Sempre attivi", "Immer aktiv" },
+    { "Attraversi i muri", "Durch W\xc3\xa4nde gehen" },
+    { "Morte istantanea", "Sofortiger Tod" },
+    { "Riempi al massimo cuori e magia", "Herzen und Magie auff\xc3\xbcllen" },
+    { "Dai una chiave", "Schl\xc3\xbcssel geben" },
+    { "Uccisione istantanea", "Sofort besiegen" },
+    { "Vita infinita", "Unendliches Leben" },
+    { "Magia infinita", "Unendliche Magie" },
+    { "Rupie infinite", "Unendlich Rubine" },
+    { "Bombe infinite", "Unendlich Bomben" },
+    { "Frecce infinite", "Unendlich Pfeile" },
     { "Obiettivo ottenuto!", "Erfolg freigeschaltet!" },
     { "Obiettivi", "Erfolge" },
     { "Storia", "Geschichte" },
@@ -1876,14 +2044,38 @@ void HdMenu_HoldLakeClearing(void) {
     g_lake_clearing = g_config.lake_clearing ? 2 : 1;
 }
 
+// written once: written again if the first choice comes back
+static bool g_aspect_written, g_render_written;
+
 static void SaveSettings() {
-  IniValue v[128];
+  IniValue v[192];
   int n = 0;
   // Senza la PPU ottimizzata ApplyConfigRules spegne solo in memoria le
   // opzioni che la richiedono (e il menu non le lascia accendere): nell'ini
   // restano le scelte dell'utente, che altrimenti si cancellavano chiudendo il menu
   bool ppu = g_config.new_renderer;
   AddIni(v, &n, "[General]", "VSync", "%d", g_config.vsync);
+  AddIni(v, &n, "[General]", "DisableFrameDelay", "%d", g_config.disable_frame_delay);
+  // of the options read at the start only the changed ones
+  if (g_next.aspect != g_started.aspect || g_next.extend_y != g_started.extend_y ||
+      g_next.unchanged_sprites != g_started.unchanged_sprites || g_next.no_visual_fixes != g_started.no_visual_fixes || g_aspect_written) {
+    char buf[80];
+    snprintf(buf, sizeof(buf), "%s%s%s%s", kAspects[g_next.aspect][0], g_next.unchanged_sprites ? ", unchanged_sprites" : "",
+             g_next.no_visual_fixes ? ", no_visual_fixes" : "", g_next.extend_y ? ", extend_y" : "");
+    AddIniStr(v, &n, "[General]", "ExtendedAspectRatio", buf);
+    g_aspect_written = true;
+  }
+  if (g_next.render != g_started.render || g_render_written) {
+    AddIniStr(v, &n, "[Graphics]", "OutputMethod", kRenders[g_next.render][0]);
+    g_render_written = true;
+  }
+  AddIni(v, &n, "[Graphics]", "NewRenderer", "%d", g_next.ppu);
+  if (g_scale_dirty) {
+    AddIni(v, &n, "[Graphics]", "WindowScale", "%d", Host_GetWindowScale());
+    AddIniStr(v, &n, "[Graphics]", "WindowSize", "Auto");
+  }
+  for (int i = 0; i < countof(kCheats); i++)
+    AddIni(v, &n, "[Cheats]", kCheats[i].ini, "%d", *kCheats[i].on);
   if (ppu) {
     AddIni(v, &n, "[Graphics]", "EnhancedMode7", "%d", g_config.enhanced_mode7);
     AddIni(v, &n, "[Graphics]", "SharpTriforce", "%d", g_config.sharp_triforce);
@@ -2055,6 +2247,8 @@ static const char *PageTitle() {
   case kPage_General: return "Generale";
   case kPage_Interface: return "Interfaccia";
   case kPage_Achievements: return "Obiettivi";
+  case kPage_Cheats: return "Trucchi";
+  case kPage_Advanced: return "Avanzate";
   }
   return "Opzioni";
 }
@@ -2198,6 +2392,56 @@ static void AddGfx(int id, int off) {
   AddItem(id + off, label, value)->disabled = !GfxAvailable(id);
 }
 
+// An option of the launcher that is not of the other tables; the ones read at the start say
+// "(on restart)" when changed
+static void AddLauncherOption(int id) {
+  const StartOptions *s = &g_started, *o = &g_next;
+  char buf[64];
+  const char *label = NULL, *value = NULL;
+  bool changed = false, disabled = false;
+  switch (id) {
+  case kOpt_Scale:
+    snprintf(buf, sizeof(buf), "%d%%", Host_GetWindowScale() * 100);
+    label = "Scala della finestra", value = buf, disabled = !Host_CanScaleWindow();
+    break;
+  case kOpt_Render: label = "Metodo di rendering", value = kRenders[o->render][1], changed = o->render != s->render; break;
+  case kOpt_Ppu: label = "PPU SNES ottimizzata", value = YesNo(o->ppu), changed = o->ppu != s->ppu; break;
+  case kOpt_FrameDelay: label = "Niente ritardo dei frame", value = YesNo(g_config.disable_frame_delay); break;
+  case kOpt_NoSpriteLimit: label = "Niente limite degli sprite", value = YesNo(g_config.no_sprite_limits); break;
+  case kOpt_UnchangedSprites: label = "Sprite invariati", value = YesNo(o->unchanged_sprites), changed = o->unchanged_sprites != s->unchanged_sprites; break;
+  case kOpt_NoVisualFixes: label = "Niente correzioni grafiche", value = YesNo(o->no_visual_fixes), changed = o->no_visual_fixes != s->no_visual_fixes; break;
+  // the wide screen needs the optimized PPU, as in the launcher
+  case kOpt_Aspect: label = "Proporzioni", value = kAspects[o->aspect][1], changed = o->aspect != s->aspect, disabled = !o->ppu; break;
+  case kOpt_ExtendY: label = "Estendi Y", value = YesNo(o->extend_y), changed = o->extend_y != s->extend_y; break;
+  default: return;
+  }
+  MenuItem *it = AddItem(id, label, value);
+  if (changed) {
+    snprintf(buf, sizeof(buf), "%s", it->value);
+    if (snprintf(it->value, sizeof(it->value), "%s %s", buf, Tr("(al riavvio)")) < 0)
+      it->value[0] = 0;
+  }
+  it->disabled = disabled;
+}
+
+static void ChangeLauncherOption(int id, int dir) {
+  StartOptions *o = &g_next;
+  switch (id) {
+  case kOpt_Scale: ChangeWindowScale(dir < 0 ? -1 : 1), g_scale_dirty = true; break;
+  case kOpt_Render: o->render = (o->render + (dir < 0 ? 2 : 1)) % 3; break;
+  case kOpt_Ppu: o->ppu = !o->ppu; break;
+  case kOpt_FrameDelay: g_config.disable_frame_delay = !g_config.disable_frame_delay; break;
+  case kOpt_NoSpriteLimit:
+    g_config.no_sprite_limits = !g_config.no_sprite_limits;
+    Host_SetPpuRenderFlags(Host_GetPpuRenderFlags() ^ kPpuRenderFlags_NoSpriteLimits);
+    break;
+  case kOpt_UnchangedSprites: o->unchanged_sprites = !o->unchanged_sprites; break;
+  case kOpt_NoVisualFixes: o->no_visual_fixes = !o->no_visual_fixes; break;
+  case kOpt_Aspect: o->aspect = (o->aspect + (dir < 0 ? 4 : 1)) % 5; break;
+  case kOpt_ExtendY: o->extend_y = !o->extend_y; break;
+  }
+}
+
 static void BuildItemsRaw(void);
 static int CaptureCmd(int id);
 
@@ -2244,15 +2488,21 @@ static void BuildItemsRaw(void) {
     AddItem(kPage_Items, "Strumenti", ">");
     AddItem(kPage_Audio, "Audio", ">");
     AddItem(kPage_Controls, "Controlli", ">");
+    AddItem(kPage_Cheats, "Trucchi", ">");
     AddItem(kPage_Saves, "Salvataggi", ">");
     AddItem(kPage_Achievements, "Obiettivi", ">");
+    AddItem(kPage_Advanced, "Avanzate", ">");
     AddItem(99, "Esci dal gioco", NULL);
     break;
   case kPage_General:
     // as the launcher's General page (its ids as on kPage_Game)
     AddHeader("Finestra");
     AddGfx(1, kGfxInGame);
+    AddLauncherOption(kOpt_Scale);
     AddHeader("Prestazioni");
+    AddLauncherOption(kOpt_Render);
+    AddLauncherOption(kOpt_Ppu);
+    AddLauncherOption(kOpt_FrameDelay);
     AddGfx(25, kGfxInGame);
     AddGfx(3, kGfxInGame);
     AddHeader("Lingua");
@@ -2261,6 +2511,8 @@ static void BuildItemsRaw(void) {
   case kPage_Graphics:
     // stesso ordine e sezioni della pagina Grafica del launcher
     AddHeader("Schermo");
+    AddLauncherOption(kOpt_Aspect);
+    AddLauncherOption(kOpt_ExtendY);
     AddGfx(28, 0);
     AddGfx(29, 0);
     AddHeader("Aspetto HD");
@@ -2433,6 +2685,20 @@ static void BuildItemsRaw(void) {
     AddItem(14, "Vibrazione del controller", kLevelNames[g_config.rumble & 3]);
     AddItem(13, "Ripristina tasti predefiniti", NULL);
     break;
+  case kPage_Cheats:
+    // as the launcher's Cheats page: the keys are chosen there
+    for (int i = 0; i < countof(kCheats); i++) {
+      if (i == 0 || i == kCheatsWithKey)
+        AddHeader(i ? "Sempre attivi" : "Trucchi con un tasto");
+      AddItem(i, kCheats[i].label, YesNo(*kCheats[i].on));
+    }
+    break;
+  case kPage_Advanced:
+    AddHeader("Compatibilit\xc3\xa0");
+    AddLauncherOption(kOpt_NoSpriteLimit);
+    AddLauncherOption(kOpt_UnchangedSprites);
+    AddLauncherOption(kOpt_NoVisualFixes);
+    break;
   case kPage_Achievements:
     // as the launcher's Achievements page: the switch, then the list
     AddHeader("Obiettivi");
@@ -2460,12 +2726,22 @@ static void Activate(int id, int dir) {
   // nelle pagine delle opzioni A non cambia niente (solo Sinistra e Destra,
   // come dice la riga di aiuto): A serve a entrare nelle pagine e per le azioni
   int page = g_page;
-  if (page == kPage_Items || page == kPage_General || page == kPage_Interface)
+  if (page == kPage_Items || page == kPage_General || page == kPage_Interface || page == kPage_Advanced)
     page = kPage_Game;  // their ids are those of kPage_Game
   if (page == kPage_Achievements) {
     // only the switch changes, with Left and Right as the other options
     if (id == 1 && dir != 0)
       HdAch_SetOn(!g_config.achievements);
+    return;
+  }
+  if (page == kPage_Cheats) {
+    if (dir != 0)
+      *kCheats[id].on = !*kCheats[id].on;
+    return;
+  }
+  if (id >= kOpt_Scale && id < kOpt_End && (page == kPage_Graphics || page == kPage_Game)) {
+    if (dir != 0)
+      ChangeLauncherOption(id, dir);
     return;
   }
   if (dir == 0 && (page == kPage_Graphics || page == kPage_Game || page == kPage_Audio))
