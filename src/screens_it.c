@@ -200,6 +200,10 @@ static int LongestTitle(void) {
   return longest;
 }
 
+// The checkered background of the file select screens (SelectFile_Func1): two
+// rows of two map entries, repeated
+static const uint16 kBack[4] = { 0x3581, 0x3582, 0x3591, 0x3592 };
+
 // The wooden scroll with the title at the top of the file select screens: the
 // same width in all of them, for the longest title of the language with one
 // blank column on each side; the titles begin after the left one. bg1 is the
@@ -211,7 +215,6 @@ static void FitTitleScroll(void) {
   static const uint16 kNameEnd[4][2] = {
     { 0x558a, 0x5589 }, { 0x559a, 0x5599 }, { 0x559a, 0x5599 }, { 0x55ad, 0x559d },
   };
-  static const uint16 kBack[4] = { 0x3581, 0x3582, 0x3591, 0x3592 };
   enum { kLeft = 2, kInside = 4, kMaxEnd = 28 };  // the left end, two columns
   if (main_module_index < 1 || main_module_index > 4)
     return;
@@ -2146,6 +2149,44 @@ static void TitleWideAfterRender(Ppu *ppu) {
 }
 
 // ---------------------------------------------------------------------------
+// Wide file select, copy, erase and name screens: their checkered background
+// fills only the first screen of BG1 (64x64 map at 0x1000), the one to its
+// right is empty and is what the bands show on both sides. While the PPU draws
+// it gets the same background, which repeats every two columns, so there are no
+// seams; the boxes and the texts stay in the middle. The background has high
+// priority: the letters of the name keyboard, which scroll on BG3, stay hidden
+// under it in the bands too
+
+enum { kFsWideMap = 0x1000, kFsWideSide = kFsWideMap + 1024 };
+
+static uint16 g_fs_wide_saved[1024];
+static bool g_fs_wide_changed;
+
+bool ScreensIt_FileSelectShown(const Ppu *ppu) {
+  const BgLayer *bg = &ppu->bgLayer[0];
+  const uint16 *map = &ppu->vram[kFsWideMap];
+  // 5: a game was chosen, the screen is still there for one frame
+  return main_module_index >= 1 && main_module_index <= 5 && ppu->mode == 1 &&
+         bg->tilemapAdr == kFsWideMap && bg->tilemapWider &&
+         map[0] == kBack[0] && map[1023] == kBack[3];
+}
+
+static void FileSelectWideBeforeRender(Ppu *ppu) {
+  if ((ppu->extraLeftCur | ppu->extraRightCur) == 0 || !ScreensIt_FileSelectShown(ppu))
+    return;
+  memcpy(g_fs_wide_saved, &ppu->vram[kFsWideSide], sizeof(g_fs_wide_saved));
+  for (int i = 0; i < 1024; i++)
+    ppu->vram[kFsWideSide + i] = kBack[(i >> 5 & 1) * 2 + (i & 1)];
+  g_fs_wide_changed = true;
+}
+
+static void FileSelectWideAfterRender(Ppu *ppu) {
+  if (g_fs_wide_changed)
+    memcpy(&ppu->vram[kFsWideSide], g_fs_wide_saved, sizeof(g_fs_wide_saved));
+  g_fs_wide_changed = false;
+}
+
+// ---------------------------------------------------------------------------
 // German letters drawn in the tiles that are blank in the font of the US
 // version (kDrawnBigTop, kDrawnBigBottom, kDrawnUmlaut), on the file select
 // screens and in the ending, while the PPU draws: as the German version draws
@@ -2293,6 +2334,7 @@ void ScreensIt_BeforeRender(Ppu *ppu) {
   g_end_changed = false;
   g_logo_changed = false;
   TitleWideBeforeRender(ppu);
+  FileSelectWideBeforeRender(ppu);
   EndingMarksBeforeRender(ppu);
   DrawnTilesBeforeRender(ppu);
   SubtitleBeforeRender(ppu);
@@ -2356,6 +2398,7 @@ void ScreensIt_AfterRender(Ppu *ppu) {
   EndingMarksAfterRender(ppu);
   TrademarkAfterRender(ppu);
   SubtitleAfterRender(ppu);
+  FileSelectWideAfterRender(ppu);
   TitleWideAfterRender(ppu);
   if (g_logo_changed) {
     memcpy(&ppu->vram[g_logo_adr], g_logo_saved, sizeof(g_logo_saved));

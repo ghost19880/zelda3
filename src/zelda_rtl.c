@@ -453,7 +453,7 @@ static void ConfigurePpuSideSpace() {
     // edges; the texts stay in the middle
     extra_left = kPpuExtraLeftRight, extra_right = kPpuExtraLeftRight;
     extra_bottom = 16;
-  } else if (mod == 20 || mod == 0 || mod == 1 || mod == 18) {
+  } else if (mod == 20 || mod == 0 || mod == 1 || mod == 18 || ScreensIt_FileSelectShown(g_zenv.ppu)) {
     // (18: schermo rosso e nero della morte, senza il mondo)
     extra_left = kPpuExtraLeftRight, extra_right = kPpuExtraLeftRight;
     extra_bottom = 16;

@@ -47,6 +47,9 @@ typedef struct Ppu Ppu;
 // number of letters go right on BG3, put in the middle to the pixel
 void ScreensIt_Bg3LineBegin(Ppu *ppu, int line);
 void ScreensIt_Bg3LineEnd(Ppu *ppu);
+// The file select, copy, erase or name screen is in the picture, also in the
+// frame after a game is chosen: its background goes on in the wide-screen bands
+bool ScreensIt_FileSelectShown(const Ppu *ppu);
 // "Nintendo presenta" all'inizio e "Fine" al posto di "The End" alla fine
 // dei titoli di coda, solo mentre la
 // PPU disegna il fotogramma (rimessi da ScreensIt_AfterRender)
